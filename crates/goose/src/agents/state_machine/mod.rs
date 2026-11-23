@@ -25,6 +25,7 @@ mod ops_subagent;
 mod ops_tool_pair_compaction;
 mod ops_tool_search;
 mod ops_toolcalling;
+mod post_tool_feedback;
 mod proactive_compaction;
 mod session;
 pub(crate) use session::run as run_goose;

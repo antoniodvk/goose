@@ -427,6 +427,7 @@ const RECORD_RESULT_SCRIPT: &str =
     "#!/bin/sh\ncat >> \"$PLUGIN_ROOT/result.log\"\nprintf '\\n' >> \"$PLUGIN_ROOT/result.log\"\nexit 0\n";
 const RECORD_POST_SCRIPT: &str =
     "#!/bin/sh\ncat >> \"$PLUGIN_ROOT/post.log\"\nprintf '\\n' >> \"$PLUGIN_ROOT/post.log\"\nexit 0\n";
+const CONTEXT_POST_SCRIPT: &str = "#!/bin/sh\ncat > /dev/null\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"post-hook-note-7731\"}}'\nexit 0\n";
 const RECORD_POST_FAILURE_SCRIPT: &str =
     "#!/bin/sh\ncat >> \"$PLUGIN_ROOT/postfail.log\"\nprintf '\\n' >> \"$PLUGIN_ROOT/postfail.log\"\nexit 0\n";
 const RECORD_EXTENDED_SCRIPT: &str =
@@ -567,6 +568,22 @@ async fn post_tool_use_receives_the_tool_output() -> Result<()> {
         "tool_output must hold the calculator result, got {}",
         posts[0]["tool_output"]
     );
+    Ok(())
+}
+
+/// what a post-tool hook returns as `additionalContext` (C198, like Claude
+/// Code) reaches the model in the tool response of the next request.
+#[tokio::test]
+async fn post_tool_use_feedback_reaches_the_model() -> Result<()> {
+    let env = RecordingHookEnv::new(&[("PostToolUse", "", "post.sh", CONTEXT_POST_SCRIPT)]);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_hook_manager(env.hook_manager());
+    api.on("add one").call(ADD, value(1));
+    api.on("post-hook-note-7731").reply("done");
+
+    pipeline.run(["add one"]).await?;
+
+    assert_eq!(pipeline.calculator_total(), 1);
     Ok(())
 }
 

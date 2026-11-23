@@ -8,6 +8,7 @@ use crate::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME;
 use crate::agents::state_machine::ops_toolcalling::{
     advertised_working_dir, request_was_advertised, tool_span,
 };
+use crate::agents::state_machine::post_tool_feedback;
 use crate::agents::state_machine::{messages_since_kickoff, ConversationEffect, GooseEffect};
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::conversation::message::{Message, MessageContent, ToolRequest, ToolResponse};
@@ -63,11 +64,14 @@ pub(crate) async fn fire_pre_tool_hooks(
     (!denials.content.is_empty()).then_some(denials)
 }
 
+/// Runs the post-tool hooks for the tool responses in `effects`. Their feedback
+/// for the model is appended to those responses, so this must run before the
+/// effects are persisted and sent.
 pub(crate) async fn fire_post_tool_hooks(
     hook_manager: &HookManager,
     tool_snapshot: &StdMutex<Option<Arc<ToolSnapshot>>>,
     session: &Session,
-    effects: &[GooseEffect],
+    effects: &mut [GooseEffect],
 ) {
     let working_dir = advertised_working_dir(tool_snapshot, session);
     let turn = session
@@ -75,12 +79,17 @@ pub(crate) async fn fire_post_tool_hooks(
         .as_ref()
         .and_then(|conversation| messages_since_kickoff(conversation).ok())
         .unwrap_or_default();
-    let hooks = appended_messages(effects)
+    let hooks = effects
+        .iter_mut()
+        .filter_map(|effect| match effect {
+            GooseEffect::Conversation(ConversationEffect::AppendMessage(message)) => Some(message),
+            _ => None,
+        })
         .flat_map(|message| {
-            message
-                .content
-                .iter()
-                .filter_map(MessageContent::as_tool_response)
+            message.content.iter_mut().filter_map(|content| match content {
+                MessageContent::ToolResponse(response) => Some(response),
+                _ => None,
+            })
         })
         .filter_map(|response| {
             let request = turn
@@ -220,7 +229,7 @@ async fn emit_post_tool_hooks(
     session_id: &str,
     working_dir: &Path,
     request: &ToolRequest,
-    response: &ToolResponse,
+    response: &mut ToolResponse,
 ) {
     let Ok(tool_call) = &request.tool_call else {
         return;
@@ -236,7 +245,7 @@ async fn emit_post_tool_hooks(
         &tool_call.name,
         &request.id,
         tool_input.as_ref(),
-        &response.tool_result,
+        &mut response.tool_result,
     )
     .await;
     if event == HookEvent::PostToolUse {
@@ -286,7 +295,8 @@ async fn emit_extended_post_hooks(
 /// Emits the post-tool event for a finished call and reports which one fired.
 ///
 /// Which event fires is policy: a result flagged `is_error` counts as a failure,
-/// as does a transport error.
+/// as does a transport error. The hooks see the result as `tool_output` and what
+/// they give back for the model is appended to it (see `post_tool_feedback`).
 async fn emit_post_tool_use(
     hook_manager: &HookManager,
     session_id: &str,
@@ -294,7 +304,7 @@ async fn emit_post_tool_use(
     tool_name: &str,
     tool_call_id: &str,
     tool_input: Option<&serde_json::Value>,
-    result: &std::result::Result<CallToolResult, ErrorData>,
+    result: &mut std::result::Result<CallToolResult, ErrorData>,
 ) -> HookEvent {
     let event = match result {
         Ok(result) if result.is_error != Some(true) => HookEvent::PostToolUse,
@@ -305,7 +315,7 @@ async fn emit_post_tool_use(
             .with_tool(tool_name.to_string(), tool_input.cloned())
             .with_tool_call_id(tool_call_id)
             .with_working_dir(working_dir.to_string());
-        hook_manager.emit(event, context).await;
+        post_tool_feedback::emit_with_feedback(hook_manager, event, context, result).await;
     }
     event
 }

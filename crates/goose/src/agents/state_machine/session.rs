@@ -203,10 +203,11 @@ impl EffectHandler<Session, GooseEffect> for TurnRuntime<'_> {
         effects: &mut [GooseEffect],
         emit: &Emitter,
     ) -> Result<()> {
+        // Before persisting: the hooks' feedback for the model joins the tool responses.
+        fire_post_tool_hooks(self.hook_manager, self.tool_snapshot, session, effects).await;
         self.session_manager
             .apply_effects(session, effects, emit)
             .await?;
-        fire_post_tool_hooks(self.hook_manager, self.tool_snapshot, session, effects).await;
         let mut turn_usage = self.usage.lock().unwrap();
         for effect in effects.iter() {
             if let Some(usage) = self.session_manager.usage(effect) {

@@ -146,29 +146,6 @@ impl ToolBatch {
         }
     }
 
-    /// Swaps in the result with the post-tool hook feedback (C198). The plain
-    /// result stays recorded while the hooks run, so a cancellation then still
-    /// keeps it.
-    fn replace(
-        &mut self,
-        request_id: &str,
-        result: std::result::Result<CallToolResult, ErrorData>,
-    ) {
-        let Some(response) = self.response.as_mut() else {
-            return;
-        };
-        if let Some(existing) = response
-            .content
-            .iter_mut()
-            .find_map(|content| match content {
-                MessageContent::ToolResponse(res) if res.id == request_id => Some(res),
-                _ => None,
-            })
-        {
-            existing.tool_result = result;
-        }
-    }
-
     fn take(&mut self) -> (Vec<Message>, Option<Message>) {
         (std::mem::take(&mut self.actions), self.response.take())
     }
@@ -184,7 +161,7 @@ fn with_recording(
     let tool_call_id = request.id.clone();
     let metadata = request.metadata.clone();
     let future = async move {
-        let mut result =
+        let result =
             crate::agents::large_response_handler::process_tool_response(result.result.await);
         batch
             .lock()
