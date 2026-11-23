@@ -332,10 +332,21 @@ fn claude_code_profile() -> bool {
     std::env::var_os("GOOSE_SKILL_LISTING").is_some()
 }
 
+/// The home folder whose personal skill folders are listed. Tests get none: the skills of
+/// whoever runs them would enter every system prompt, and on Windows `dirs::home_dir`
+/// cannot be redirected by `HOME` (N1107: 19,700 characters of personal skills pushed
+/// `compaction_lifecycle` over its threshold one turn early).
+fn personal_home() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    dirs::home_dir()
+}
+
 fn all_skill_dirs_with_config(working_dir: Option<&Path>, config: &Config) -> Vec<SkillDirectory> {
     skill_dirs_with_config(
         claude_code_profile(),
-        dirs::home_dir().as_deref(),
+        personal_home().as_deref(),
         working_dir,
         config,
     )
