@@ -86,10 +86,13 @@ pub(crate) async fn fire_post_tool_hooks(
             _ => None,
         })
         .flat_map(|message| {
-            message.content.iter_mut().filter_map(|content| match content {
-                MessageContent::ToolResponse(response) => Some(response),
-                _ => None,
-            })
+            message
+                .content
+                .iter_mut()
+                .filter_map(|content| match content {
+                    MessageContent::ToolResponse(response) => Some(response),
+                    _ => None,
+                })
         })
         .filter_map(|response| {
             let request = turn
