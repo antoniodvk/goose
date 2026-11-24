@@ -3,6 +3,7 @@
 //! `crate::sources`, which generalizes across source types.
 
 mod builtin;
+mod chat_skills;
 mod supporting_files;
 
 pub(crate) use supporting_files::{
@@ -361,7 +362,8 @@ fn skill_dirs_with_config(
     if claude_profile {
         return claude_skill_dirs(home, working_dir, config);
     }
-    goose_skill_dirs(home, working_dir, config)
+    chat_skills::skill_dirs(home, working_dir)
+        .unwrap_or_else(|| goose_skill_dirs(home, working_dir, config))
 }
 
 /// Claude Code's own skill locations (Claude Code 2.1.319: `pWr` in its program; docs
