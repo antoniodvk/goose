@@ -606,9 +606,14 @@ impl StateMachineServices {
         slot.1.clone()
     }
 
+    /// Hooks fired by `session`; a subagent's carry its parent session and name (C392).
+    pub(super) fn hooks_for_session(&self, session: &Session) -> crate::hooks::HookManager {
+        self.hooks_for(&session.working_dir).for_session(session)
+    }
+
     pub(super) async fn session_hooks(&self, session_id: &str) -> crate::hooks::HookManager {
         match self.session_manager.get_session(session_id, false).await {
-            Ok(session) => self.hooks_for(&session.working_dir),
+            Ok(session) => self.hooks_for_session(&session),
             Err(error) => {
                 warn!(%error, "No session for hooks; using the process directory");
                 let dir = std::env::current_dir().unwrap_or_default();
@@ -1347,7 +1352,7 @@ impl StateMachineServices {
                 steer_queue,
             )
             .await;
-        let hook_manager = self.hooks_for(&session.working_dir);
+        let hook_manager = self.hooks_for_session(&session);
         let tool_snapshot = self
             .runtime
             .confirmations

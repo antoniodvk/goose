@@ -102,7 +102,7 @@ impl StateMachineServices {
         if prompt.is_empty() {
             return;
         }
-        let hook_manager = self.hooks_for(&session.working_dir);
+        let hook_manager = self.hooks_for_session(session);
         hook_manager
             .emit(
                 HookEvent::UserPromptSubmit,

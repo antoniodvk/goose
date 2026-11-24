@@ -924,6 +924,15 @@ async fn a_subagent_runs_the_parents_hooks_and_is_released_when_it_finishes() ->
         panic!("expected one shell call through the hook, got {subagent_shell_calls:?}");
     };
     assert_ne!(subagent_id, &session_id);
+    let subagent_shell_payload = payloads
+        .iter()
+        .find(|payload| payload["tool_name"].as_str() == Some("shell"))
+        .expect("the subagent's shell call reached the hook");
+    assert_eq!(
+        subagent_shell_payload["parent_session_id"].as_str(),
+        Some(session_id.as_str())
+    );
+    assert!(subagent_shell_payload.get("subagent_name").is_none());
     assert_eq!(
         sessions_where("SessionEnd", None),
         std::slice::from_ref(subagent_id)

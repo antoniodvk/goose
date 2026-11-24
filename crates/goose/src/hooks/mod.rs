@@ -23,6 +23,9 @@
 //! action types are ignored per the spec. Hook scripts receive the JSON event
 //! context on stdin and SHOULD exit 0 on success.
 
+mod subagent;
+pub use subagent::DelegateSource;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -256,6 +259,12 @@ pub struct HookContext {
     /// `PreToolUseResult` on deny only: the reason the plugin gave.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Subagent sessions only: the session that delegated to it (C392, `subagent.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    /// Subagent sessions only: the `source` it was delegated from, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_name: Option<String>,
 }
 
 impl HookContext {
@@ -275,6 +284,8 @@ impl HookContext {
             policy_evaluated: None,
             blocked_by: None,
             reason: None,
+            parent_session_id: None,
+            subagent_name: None,
         }
     }
 
@@ -417,6 +428,7 @@ pub(crate) struct HookDenial {
 #[derive(Debug, Default, Clone)]
 pub struct HookManager {
     rules: Arc<HashMap<HookEvent, Vec<LoadedRule>>>,
+    subagent: Option<Arc<subagent::SubagentIdentity>>,
 }
 
 impl HookManager {
@@ -480,6 +492,7 @@ impl HookManager {
 
         Self {
             rules: Arc::new(rules),
+            subagent: None,
         }
     }
 
@@ -528,6 +541,7 @@ impl HookManager {
         if !self.has_hooks(event) {
             return;
         }
+        let ctx = self.stamp(ctx);
         let payload = match serde_json::to_string(&ctx) {
             Ok(s) => s,
             Err(err) => {
@@ -544,11 +558,12 @@ impl HookManager {
         .await;
     }
 
-    pub(crate) async fn emit_pre_tool_use_result(&self, payload: PreToolUseResultPayload) {
+    pub(crate) async fn emit_pre_tool_use_result(&self, mut payload: PreToolUseResultPayload) {
         let event = HookEvent::PreToolUseResult;
         if !self.has_hooks(event) {
             return;
         }
+        payload.context = self.stamp(payload.context);
         let json = match serde_json::to_string(&payload) {
             Ok(s) => s,
             Err(err) => {
@@ -636,6 +651,7 @@ impl HookManager {
             return banners;
         }
 
+        let ctx = self.stamp(ctx);
         let payload = match serde_json::to_string(&ctx) {
             Ok(s) => s,
             Err(err) => {
@@ -706,6 +722,7 @@ impl HookManager {
         if matched.is_empty() {
             return Vec::new();
         }
+        let ctx = self.stamp(ctx);
         let payload = match serde_json::to_string(&ctx) {
             Ok(s) => s,
             Err(err) => {
@@ -770,6 +787,7 @@ impl HookManager {
             return HookChainOutcome::allow(false);
         }
 
+        let ctx = self.stamp(ctx);
         let payload = match serde_json::to_string(&ctx) {
             Ok(payload) => payload,
             Err(err) => {

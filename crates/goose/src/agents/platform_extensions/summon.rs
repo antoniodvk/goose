@@ -1094,6 +1094,8 @@ impl SummonClient {
         EnabledExtensionsState::new(subagent_config.extensions)
             .to_extension_data(&mut extension_data)
             .map_err(|e| format!("Failed to save delegate extensions: {e}"))?;
+        crate::hooks::DelegateSource::save(params.source.as_deref(), &mut extension_data)
+            .map_err(|e| format!("Failed to save delegate source: {e}"))?;
 
         let name = params
             .description
