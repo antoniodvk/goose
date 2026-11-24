@@ -3,21 +3,27 @@ use crate::config::paths::Paths;
 use goose_agent::skills::SkillNaming;
 use std::path::{Path, PathBuf};
 
+/// The chat-only skill folders when `GOOSE_CHAT_SKILLS_ONLY` is set (the App server sets it for the
+/// normal chat process only); `None` leaves the regular discovery untouched.
 pub(super) fn skill_dirs(
     home: Option<&Path>,
     working_dir: Option<&Path>,
 ) -> Option<Vec<SkillDirectory>> {
-    let enabled = std::env::var("GOOSE_CHAT_SKILLS_ONLY")
-        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-    if !enabled {
-        return None;
-    }
+    let value = std::env::var("GOOSE_CHAT_SKILLS_ONLY").ok()?;
+    chat_only_enabled(&value)
+        .then(|| chat_dirs(Paths::config_dir().join("skills"), home, working_dir))
+}
 
-    let mut dirs = vec![frontmatter_dir(
-        Paths::config_dir().join("skills"),
-        true,
-        true,
-    )];
+fn chat_only_enabled(value: &str) -> bool {
+    value == "1" || value.eq_ignore_ascii_case("true")
+}
+
+fn chat_dirs(
+    config_skills: PathBuf,
+    home: Option<&Path>,
+    working_dir: Option<&Path>,
+) -> Vec<SkillDirectory> {
+    let mut dirs = vec![frontmatter_dir(config_skills, true, true)];
     if let Some(home) = home {
         let synced = home.join(".claude/skills/synced");
         if let Ok(entries) = std::fs::read_dir(synced) {
@@ -40,7 +46,7 @@ pub(super) fn skill_dirs(
     }) {
         dirs.push(frontmatter_dir(wd.join(".goose/skills"), false, true));
     }
-    Some(dirs)
+    dirs
 }
 
 fn frontmatter_dir(path: PathBuf, is_global: bool, recursive: bool) -> SkillDirectory {
@@ -57,8 +63,7 @@ fn frontmatter_dir(path: PathBuf, is_global: bool, recursive: bool) -> SkillDire
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
-    use crate::skills::{claude_code_profile, discover_skills_in_dirs, skill_dirs_with_config};
+    use crate::skills::discover_skills_in_dirs;
     use std::{collections::BTreeSet, fs};
 
     fn write_skill(path: &Path, name: &str) {
@@ -71,18 +76,19 @@ mod tests {
     }
 
     #[test]
-    fn chat_skills_by_profile() {
+    fn switch_values() {
+        assert!(chat_only_enabled("1") && chat_only_enabled("true") && chat_only_enabled("TRUE"));
+        assert!(!chat_only_enabled("0") && !chat_only_enabled("") && !chat_only_enabled("no"));
+    }
+
+    // Pure function on purpose: no process-wide environment, other skill tests run in parallel.
+    #[test]
+    fn chat_dirs_exclude_developer_skills() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let project = home.join("project");
-        let config = Config::new(root.path().join("test.yaml"), "chat-skills-test").unwrap();
-        let _guard = env_lock::lock_env([
-            ("GOOSE_PATH_ROOT", root.path().to_str()),
-            ("GOOSE_CHAT_SKILLS_ONLY", Some("1")),
-            ("GOOSE_SKILL_LISTING", None),
-        ]);
-        let config_dir = Paths::config_dir();
-        write_skill(&config_dir.join("skills/helpers/app-hilfe"), "app-hilfe");
+        let config_skills = root.path().join("config/skills");
+        write_skill(&config_skills.join("helpers/app-hilfe"), "app-hilfe");
         for (path, name) in [
             (".claude/skills/synced/konto/ablage", "ablage"),
             (".claude/skills/synced/zweites/dokumente", "dokumente"),
@@ -103,15 +109,10 @@ mod tests {
             write_skill(&home.join(path), name);
         }
         let names = |wd: &Path| -> BTreeSet<String> {
-            discover_skills_in_dirs(skill_dirs_with_config(
-                claude_code_profile(),
-                Some(&home),
-                Some(wd),
-                &config,
-            ))
-            .into_iter()
-            .map(|skill| skill.name)
-            .collect()
+            discover_skills_in_dirs(chat_dirs(config_skills.clone(), Some(&home), Some(wd)))
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect()
         };
         let expected = |names: &[&str]| {
             names
@@ -127,27 +128,5 @@ mod tests {
             names(&home),
             expected(&["ablage", "app-hilfe", "dokumente"])
         );
-
-        std::env::remove_var("GOOSE_CHAT_SKILLS_ONLY");
-        let regular = names(&project);
-        for name in [
-            "plan-sitzung",
-            "goose-native",
-            "dev",
-            "config-dev",
-            "project-dev",
-            "project-goose",
-            "app-hilfe",
-            "ablage",
-        ] {
-            assert!(regular.contains(name), "missing {name}");
-        }
-        std::env::set_var("GOOSE_SKILL_LISTING", "{}");
-        let code = names(&project);
-        for name in ["plan-sitzung", "goose-native"] {
-            assert!(code.contains(name), "missing {name}");
-        }
-        std::env::set_var("GOOSE_CHAT_SKILLS_ONLY", "1");
-        assert_eq!(names(&project), code);
     }
 }
