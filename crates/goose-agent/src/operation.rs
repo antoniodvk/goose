@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::command::Command;
 use crate::events::AgentEvent;
+use crate::live_action_required::LiveActionRequired;
 use goose_provider_types::conversation::message::{Message, MessageContent, MessageErrorKind};
 use goose_provider_types::conversation::{effective_role, Conversation, EffectiveRole};
 use goose_provider_types::maybe_send::{MaybeSend, MaybeSync};
@@ -267,11 +268,16 @@ impl From<Conversation> for ConversationEffect {
 pub struct Emitter {
     tx: mpsc::UnboundedSender<AgentEvent>,
     cancel: CancellationToken,
+    live_action_required: LiveActionRequired,
 }
 
 impl Emitter {
     pub fn new(tx: mpsc::UnboundedSender<AgentEvent>, cancel: CancellationToken) -> Self {
-        Self { tx, cancel }
+        Self {
+            tx,
+            cancel,
+            live_action_required: LiveActionRequired::default(),
+        }
     }
 
     pub fn emit(&self, event: AgentEvent) {
@@ -280,8 +286,14 @@ impl Emitter {
 
     pub fn message(&self, message: Message) -> Message {
         let message = message.with_generated_id_if_missing();
+        self.live_action_required.record(&message);
         self.emit(AgentEvent::Message(message.clone()));
         message
+    }
+
+    /// Whether `message` already went out live through [`Emitter::message`] as an action request.
+    pub fn sent_action_required_live(&self, message: &Message) -> bool {
+        self.live_action_required.contains(message)
     }
 
     pub fn cancel_token(&self) -> &CancellationToken {

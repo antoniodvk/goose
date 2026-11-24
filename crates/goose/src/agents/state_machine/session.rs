@@ -147,7 +147,9 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
         for (index, effect) in effects.iter().enumerate() {
             match effect {
                 GooseEffect::Conversation(ConversationEffect::AppendMessage(message)) => {
-                    if contains_tool_confirmation_request(message) {
+                    if contains_tool_confirmation_request(message)
+                        && !emit.sent_action_required_live(message)
+                    {
                         // Responses can arrive immediately, so publish only after the persistence pass.
                         emit.emit(AgentEvent::Message(message.clone()));
                     }

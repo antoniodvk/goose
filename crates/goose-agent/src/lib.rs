@@ -6,6 +6,7 @@ pub mod exit_on_error;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod extension;
 pub mod inference;
+mod live_action_required;
 pub mod machine;
 pub mod max_turns;
 pub mod operation;
