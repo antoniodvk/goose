@@ -264,3 +264,56 @@ async fn leaves_load_skill_calls_alone_while_the_session_has_skills_off() -> Res
     assert!(matches!(on, OperationResult::Applied(_)));
     Ok(())
 }
+
+/// Session type `u8`: 0 = standard list, 1 = host text, 2 = host text that is empty.
+struct Formatted;
+
+#[async_trait]
+impl SkillSource<u8> for Formatted {
+    fn prompt_instructions(&self, session: &u8, skills: &[SourceEntry]) -> Option<String> {
+        match session {
+            1 => Some(format!("# Skills\n- {} (host text)", skills[0].name)),
+            2 => Some(String::new()),
+            _ => None,
+        }
+    }
+
+    async fn skills(&self, _session: &u8) -> Result<Vec<SourceEntry>> {
+        Skills.skills(&()).await
+    }
+
+    async fn read_supporting_file(
+        &self,
+        skill: &SourceEntry,
+        relative_path: &Path,
+    ) -> Result<String> {
+        Skills.read_supporting_file(skill, relative_path).await
+    }
+}
+
+#[tokio::test]
+async fn the_host_can_replace_the_skills_prompt_text() -> Result<()> {
+    let op = SkillOperation::new(Arc::new(Formatted));
+    let prompt = |session: u8| {
+        let op = &op;
+        async move {
+            Operation::<u8, ConversationEffect>::prompt_parts(op, &session, &Conversation::empty())
+                .await
+        }
+    };
+
+    let standard = prompt(0).await?;
+    assert!(standard[0].1.contains("- review: Review a component"));
+
+    let host = prompt(1).await?;
+    assert_eq!(
+        host,
+        [(
+            "skills".to_string(),
+            "# Skills\n- review (host text)".to_string()
+        )]
+    );
+
+    assert!(prompt(2).await?.is_empty());
+    Ok(())
+}

@@ -34,6 +34,13 @@ pub trait SkillSource<S>: MaybeSend + MaybeSync {
         true
     }
 
+    /// The host's own text for the skills section of the system prompt, given the sorted
+    /// skills. `None` uses the standard list (`- name: description`); an empty text offers
+    /// no section.
+    fn prompt_instructions(&self, _session: &S, _skills: &[SourceEntry]) -> Option<String> {
+        None
+    }
+
     /// `relative_path` is one of `skill.supporting_files`, relative to `skill.path`.
     async fn read_supporting_file(
         &self,
@@ -334,6 +341,13 @@ where
         let skills = self.sorted_skills(session).await?;
         if skills.is_empty() {
             return Ok(Vec::new());
+        }
+        if let Some(instructions) = self.source.prompt_instructions(session, &skills) {
+            return Ok(if instructions.is_empty() {
+                Vec::new()
+            } else {
+                vec![("skills".to_string(), instructions)]
+            });
         }
         let mut instructions = String::from(
             "# Skills\n\nYou have these skills at your disposal. Load one when it can help with the task or when the user asks for it:",

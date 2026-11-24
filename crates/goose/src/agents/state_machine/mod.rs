@@ -28,6 +28,7 @@ mod ops_toolcalling;
 mod post_tool_feedback;
 mod proactive_compaction;
 mod session;
+mod skill_listing;
 pub(crate) use session::run as run_goose;
 mod tool_approval;
 mod tool_confirmation;
