@@ -130,10 +130,17 @@ fn agent_tool_names(value: &serde_json::Value) -> Vec<String> {
 /// GOOSE_SUBAGENT_TOOL_MAP ({"<Claude Code tool>": ["<extension>__<tool>" | "<extension>", ...]}) translates the
 /// agent file's `tools:`; Claude's MCP names (mcp__<server>__<tool>) map to <server>__<tool> by themselves.
 /// Without the map (only the Goose Code process sets it) `tools:` stays unused and the helper keeps every extension (C115).
-fn agent_tool_filter(tools: &[String]) -> Option<HashMap<String, Option<Vec<String>>>> {
-    let map = Config::global()
-        .get_param::<HashMap<String, Vec<String>>>("GOOSE_SUBAGENT_TOOL_MAP")
-        .ok()?;
+/// A `tools:` list of which no name can be translated is an error naming the agent file (C396), not an agent without tools.
+fn agent_tool_filter(
+    agent: &str,
+    agent_file: &str,
+    tools: &[String],
+) -> Result<Option<HashMap<String, Option<Vec<String>>>>> {
+    let Ok(map) =
+        Config::global().get_param::<HashMap<String, Vec<String>>>("GOOSE_SUBAGENT_TOOL_MAP")
+    else {
+        return Ok(None);
+    };
     let mut allowed: HashMap<String, Option<Vec<String>>> = HashMap::new();
     for tool in tools {
         let targets = match map.get(tool) {
@@ -164,7 +171,15 @@ fn agent_tool_filter(tools: &[String]) -> Option<HashMap<String, Option<Vec<Stri
             }
         }
     }
-    Some(allowed)
+    if allowed.is_empty() {
+        anyhow::bail!(
+            "Subagent {}: none of its tools ({}) are available here. Fix the tools line of {} or the tool map.",
+            agent,
+            tools.join(", "),
+            agent_file
+        );
+    }
+    Ok(Some(allowed))
 }
 
 fn parse_agent_content(content: &str, path: &Path) -> Option<SourceEntry> {
@@ -693,8 +708,12 @@ impl SummonClient {
         Ok(sources.iter().find(|s| s.name == name).cloned())
     }
 
-    /// The `tools:` list of the named agent a delegate call starts, if it has one.
-    async fn agent_tools(&self, params: &DelegateParams, parent: &Session) -> Option<Vec<String>> {
+    /// File path and `tools:` list of the named agent a delegate call starts, if it has a list.
+    async fn agent_tools(
+        &self,
+        params: &DelegateParams,
+        parent: &Session,
+    ) -> Option<(String, Vec<String>)> {
         let name = params.source.as_deref()?;
         let source = self
             .resolve_source(&parent.id, name, &parent.working_dir)
@@ -704,7 +723,7 @@ impl SummonClient {
             return None;
         }
         let tools = agent_tool_names(source.properties.get("tools")?);
-        (!tools.is_empty()).then_some(tools)
+        (!tools.is_empty()).then_some((source.path, tools))
     }
 
     async fn load_subrecipe_content(&self, session_id: &str, name: &str) -> Result<String, String> {
@@ -1428,12 +1447,12 @@ impl SummonClient {
         }
 
         // A named agent with `tools:` gets only those tools, as in Claude Code (C115).
-        if let Some(allowed) = self
-            .agent_tools(params, session)
-            .await
-            .as_deref()
-            .and_then(agent_tool_filter)
-        {
+        let agent_tools = self.agent_tools(params, session).await;
+        let allowed = match (&agent_tools, params.source.as_deref()) {
+            (Some((file, tools)), Some(name)) => agent_tool_filter(name, file, tools)?,
+            _ => None,
+        };
+        if let Some(allowed) = allowed {
             extensions = extensions
                 .into_iter()
                 .filter_map(|ext| match allowed.get(&ext.key()) {
@@ -2833,6 +2852,32 @@ You review code."#;
                 expected
             );
         }
+    }
+
+    #[test]
+    #[serial]
+    fn test_agent_tool_filter_empty_translation_is_error() {
+        let _env = env_lock::lock_env([(
+            "GOOSE_SUBAGENT_TOOL_MAP",
+            Some(r#"{"Read": ["developer__read"]}"#),
+        )]);
+
+        let none_known = vec!["Foo".to_string(), "Bar".to_string()];
+        let err = agent_tool_filter("scout", "/agents/scout.md", &none_known)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("scout"), "{err}");
+        assert!(err.contains("/agents/scout.md"), "{err}");
+        assert!(err.contains("Foo, Bar"), "{err}");
+
+        let some_known = vec!["Foo".to_string(), "Read".to_string()];
+        let allowed = agent_tool_filter("scout", "/agents/scout.md", &some_known)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            allowed.get("developer"),
+            Some(&Some(vec!["read".to_string()]))
+        );
     }
 
     fn empty_recipe() -> crate::recipe::Recipe {
