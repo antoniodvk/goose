@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use goose_agent::skills::SkillSource;
 use goose_sdk_types::custom_requests::SourceEntry;
 
-use crate::session::Session;
+use crate::session::{Session, SkillsState};
 
 pub(crate) const NO_SKILLS_HELP: &str = "No skills installed.\n\n\
     Skills are loaded from SKILL.md files in:\n  \
@@ -17,7 +17,14 @@ pub(crate) struct GooseSkillSource;
 
 #[async_trait]
 impl SkillSource<Session> for GooseSkillSource {
+    fn is_enabled(&self, session: &Session) -> bool {
+        SkillsState::enabled_for(session)
+    }
+
     async fn skills(&self, session: &Session) -> Result<Vec<SourceEntry>> {
+        if !self.is_enabled(session) {
+            return Ok(Vec::new());
+        }
         crate::skills::skills_for_session(&session.working_dir)
     }
 
@@ -99,5 +106,80 @@ mod tests {
             .unwrap();
 
         assert!(content.contains("Symlinked guidance."));
+    }
+
+    fn session_with_skill(skills_enabled: Option<bool>) -> (tempfile::TempDir, Session) {
+        use crate::session::ExtensionState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join(".agents/skills/review-gate-test");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: review-gate-test\ndescription: Review helper\n---\nBody\n",
+        )
+        .unwrap();
+        let mut session = Session {
+            working_dir: dir.path().to_path_buf(),
+            ..Session::default()
+        };
+        if let Some(enabled) = skills_enabled {
+            SkillsState { enabled }
+                .to_extension_data(&mut session.extension_data)
+                .unwrap();
+        }
+        (dir, session)
+    }
+
+    async fn offered(session: &Session) -> (usize, usize, usize) {
+        use crate::conversation::Conversation;
+        use goose_agent::operation::{ConversationEffect, Operation};
+        use goose_agent::skills::SkillOperation;
+        use std::sync::Arc;
+
+        let op = SkillOperation::new(Arc::new(GooseSkillSource));
+        let conversation = Conversation::empty();
+        let prompt =
+            Operation::<Session, ConversationEffect>::prompt_parts(&op, session, &conversation)
+                .await
+                .unwrap();
+        let tools = Operation::<Session, ConversationEffect>::inference_tools(&op, session)
+            .await
+            .unwrap();
+        let commands = Operation::<Session, ConversationEffect>::commands(&op, session)
+            .await
+            .unwrap();
+        (prompt.len(), tools.len(), commands.len())
+    }
+
+    #[tokio::test]
+    async fn skills_off_session_offers_no_skills_prompt_tool_or_commands() {
+        let (_dir, mut session) = session_with_skill(Some(false));
+
+        assert!(GooseSkillSource.skills(&session).await.unwrap().is_empty());
+        assert_eq!(offered(&session).await, (0, 0, 0));
+
+        // The live toggle (`_goose/unstable/session/skills/set`) takes effect in the same chat.
+        {
+            use crate::session::ExtensionState;
+            SkillsState { enabled: true }
+                .to_extension_data(&mut session.extension_data)
+                .unwrap();
+        }
+        let skills = GooseSkillSource.skills(&session).await.unwrap();
+        assert!(skills.iter().any(|skill| skill.name == "review-gate-test"));
+        let (prompt, tools, commands) = offered(&session).await;
+        assert_eq!((prompt, tools), (1, 1));
+        assert!(commands >= 2, "/skills plus the skill commands");
+    }
+
+    #[tokio::test]
+    async fn session_without_skills_state_keeps_skills_on() {
+        let (_dir, session) = session_with_skill(None);
+
+        assert!(GooseSkillSource.is_enabled(&session));
+        let (prompt, tools, commands) = offered(&session).await;
+        assert_eq!((prompt, tools), (1, 1));
+        assert!(commands >= 2);
     }
 }

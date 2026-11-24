@@ -29,6 +29,11 @@ pub const LOAD_SKILL_TOOL_NAME: &str = "load_skill";
 pub trait SkillSource<S>: MaybeSend + MaybeSync {
     async fn skills(&self, session: &S) -> Result<Vec<SourceEntry>>;
 
+    /// Whether this session sees skills at all (skill list, `load_skill`, skill slash commands).
+    fn is_enabled(&self, _session: &S) -> bool {
+        true
+    }
+
     /// `relative_path` is one of `skill.supporting_files`, relative to `skill.path`.
     async fn read_supporting_file(
         &self,
@@ -277,6 +282,9 @@ where
     }
 
     async fn commands(&self, session: &S) -> Result<Vec<Command<'_, S, E>>> {
+        if !self.source.is_enabled(session) {
+            return Ok(Vec::new());
+        }
         let skills = self.sorted_skills(session).await?;
         let mut commands = vec![Command::new(
             "skills",
@@ -308,7 +316,10 @@ where
         Ok(commands)
     }
 
-    async fn inference_tools(&self, _session: &S) -> Result<Vec<Tool>> {
+    async fn inference_tools(&self, session: &S) -> Result<Vec<Tool>> {
+        if !self.source.is_enabled(session) {
+            return Ok(Vec::new());
+        }
         Ok(vec![load_skill_tool()])
     }
 
@@ -317,6 +328,9 @@ where
         session: &S,
         _conversation: &Conversation,
     ) -> Result<Vec<(String, String)>> {
+        if !self.source.is_enabled(session) {
+            return Ok(Vec::new());
+        }
         let skills = self.sorted_skills(session).await?;
         if skills.is_empty() {
             return Ok(Vec::new());
@@ -336,6 +350,9 @@ where
         conversation: &Conversation,
         emit: &Emitter,
     ) -> Result<OperationResult<E>> {
+        if !self.source.is_enabled(session) {
+            return not_applicable();
+        }
         let pending = pending_load_skill_calls(messages_since_kickoff(conversation)?);
         if pending.is_empty() {
             return not_applicable();

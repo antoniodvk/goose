@@ -181,3 +181,86 @@ async fn lists_skills_in_the_prompt_and_runs_them_as_commands() -> Result<()> {
         .contains("Review Card against a11y."));
     Ok(())
 }
+
+/// Session type `bool` is the per-session "skills on" switch (the host's `SkillsState`).
+struct Gated;
+
+#[async_trait]
+impl SkillSource<bool> for Gated {
+    fn is_enabled(&self, session: &bool) -> bool {
+        *session
+    }
+
+    async fn skills(&self, _session: &bool) -> Result<Vec<SourceEntry>> {
+        Skills.skills(&()).await
+    }
+
+    async fn read_supporting_file(
+        &self,
+        skill: &SourceEntry,
+        relative_path: &Path,
+    ) -> Result<String> {
+        Skills.read_supporting_file(skill, relative_path).await
+    }
+}
+
+async fn offered(
+    op: &SkillOperation<'_, bool>,
+    enabled: bool,
+) -> Result<(Vec<(String, String)>, Vec<String>, Vec<String>)> {
+    let prompt =
+        Operation::<bool, ConversationEffect>::prompt_parts(op, &enabled, &Conversation::empty())
+            .await?;
+    let tools = Operation::<bool, ConversationEffect>::inference_tools(op, &enabled)
+        .await?
+        .into_iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    let commands = Operation::<bool, ConversationEffect>::commands(op, &enabled)
+        .await?
+        .into_iter()
+        .map(|command| command.name)
+        .collect();
+    Ok((prompt, tools, commands))
+}
+
+#[tokio::test]
+async fn offers_nothing_while_the_session_has_skills_off_and_everything_once_on() -> Result<()> {
+    let op = SkillOperation::new(Arc::new(Gated));
+
+    let (prompt, tools, commands) = offered(&op, false).await?;
+    assert!(prompt.is_empty(), "no # Skills prompt part: {prompt:?}");
+    assert!(tools.is_empty(), "no load_skill tool: {tools:?}");
+    assert!(
+        commands.is_empty(),
+        "no /skills or skill commands: {commands:?}"
+    );
+
+    let (prompt, tools, commands) = offered(&op, true).await?;
+    assert_eq!(prompt[0].0, "skills");
+    assert!(prompt[0].1.contains("- review: Review a component"));
+    assert_eq!(tools, [LOAD_SKILL_TOOL_NAME]);
+    assert_eq!(commands, ["skills", "review"]);
+
+    let (prompt, tools, commands) = offered(&op, false).await?;
+    assert!(prompt.is_empty() && tools.is_empty() && commands.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn leaves_load_skill_calls_alone_while_the_session_has_skills_off() -> Result<()> {
+    let op = SkillOperation::new(Arc::new(Gated));
+    let conversation = Conversation::new_unvalidated(vec![
+        Message::user().with_text("use the skill"),
+        load_skill_call("skill", json!({ "name": "review" }), true),
+    ]);
+
+    let off =
+        Operation::<bool, ConversationEffect>::run(&op, &false, &conversation, &emitter()).await?;
+    assert!(matches!(off, OperationResult::NotApplicable));
+
+    let on =
+        Operation::<bool, ConversationEffect>::run(&op, &true, &conversation, &emitter()).await?;
+    assert!(matches!(on, OperationResult::Applied(_)));
+    Ok(())
+}
