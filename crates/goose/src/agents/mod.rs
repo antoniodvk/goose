@@ -2,6 +2,7 @@ mod active_run;
 pub mod background_subagents;
 pub mod container;
 pub mod context_report;
+mod delegate_final_schema;
 pub mod execute_commands;
 pub mod extension;
 pub mod extension_config;

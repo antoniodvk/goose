@@ -1099,11 +1099,7 @@ impl SummonClient {
             .is_none()
         {
             recipe.response = Some(Response {
-                json_schema: Some(serde_json::json!({
-                    "type": "object",
-                    "properties": {"summary": {"type": "string"}},
-                    "required": ["summary"]
-                })),
+                json_schema: Some(crate::agents::delegate_final_schema::default_delegate_schema()),
             });
         }
         FinalOutputTool::try_new(recipe.response.as_ref().unwrap().clone())
@@ -1882,7 +1878,7 @@ mod tests {
                 .json_schema
                 .as_ref()
                 .unwrap()["required"],
-            serde_json::json!(["summary"])
+            serde_json::json!(["summary", "status"])
         );
         assert!(
             EnabledExtensionsState::from_extension_data(&child.extension_data)
