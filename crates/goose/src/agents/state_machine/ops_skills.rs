@@ -112,13 +112,16 @@ mod tests {
         use crate::session::ExtensionState;
 
         let dir = tempfile::tempdir().unwrap();
-        let skill_dir = dir.path().join(".agents/skills/review-gate-test");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(
-            skill_dir.join("SKILL.md"),
-            "---\nname: review-gate-test\ndescription: Review helper\n---\nBody\n",
-        )
-        .unwrap();
+        // Both project locations: the Claude profile (`GOOSE_SKILL_LISTING`) reads only `.claude/skills`.
+        for root in [".agents/skills", ".claude/skills"] {
+            let skill_dir = dir.path().join(root).join("review-gate-test");
+            std::fs::create_dir_all(&skill_dir).unwrap();
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                "---\nname: review-gate-test\ndescription: Review helper\n---\nBody\n",
+            )
+            .unwrap();
+        }
         let mut session = Session {
             working_dir: dir.path().to_path_buf(),
             ..Session::default()
