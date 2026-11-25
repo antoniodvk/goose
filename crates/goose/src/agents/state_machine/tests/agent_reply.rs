@@ -890,7 +890,7 @@ async fn a_subagent_runs_the_parents_hooks_and_is_released_when_it_finishes() ->
         .call("shell", json!({ "command": "echo marker-from-subagent" }));
     api.on("marker-from-subagent").call(
         crate::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME,
-        json!({ "summary": "printed it" }),
+        json!({ "summary": "printed it", "status": "done" }),
     );
     api.on("printed it").reply("the subagent printed it");
 
@@ -1063,7 +1063,7 @@ async fn a_subagent_asks_the_parents_client_for_approval_in_the_parents_mode() -
         .call("shell", json!({ "command": "echo marker-from-subagent" }));
     api.on("marker-from-subagent").call(
         crate::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME,
-        json!({ "summary": "printed it" }),
+        json!({ "summary": "printed it", "status": "done" }),
     );
     api.on("printed it").reply("the subagent printed it");
 
@@ -1151,7 +1151,7 @@ async fn a_subagents_elicitation_is_answered_by_the_parents_client() -> Result<(
         .call("asks_a_name__elicit", json!({ "echo_meta": true }));
     api.on("Ada Lovelace").call(
         crate::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME,
-        json!({ "summary": "it was Ada" }),
+        json!({ "summary": "it was Ada", "status": "done" }),
     );
     api.on("it was Ada").reply("Ada asked");
 
@@ -1235,12 +1235,12 @@ async fn concurrent_subagents_get_their_own_answers_for_the_same_tool_call_id() 
     )]);
     api.on("ran-approved").call(
         crate::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME,
-        json!({ "summary": "approved one ran" }),
+        json!({ "summary": "approved one ran", "status": "done" }),
     );
     api.on(crate::agents::tool_execution::DECLINED_RESPONSE)
         .call(
             crate::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME,
-            json!({ "summary": "denied one stopped" }),
+            json!({ "summary": "denied one stopped", "status": "done" }),
         );
     api.on("denied one stopped").reply("both are back");
 
@@ -1526,7 +1526,7 @@ async fn resume_until_completed(
     );
     api.on("finish the count").call(
         crate::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME,
-        json!({ "summary": "counted after resume" }),
+        json!({ "summary": "counted after resume", "status": "done" }),
     );
     api.on("counted after resume").reply("all done");
     reply_approving(services, session_id, "resume it", None).await?;
