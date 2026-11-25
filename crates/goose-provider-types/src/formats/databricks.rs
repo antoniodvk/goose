@@ -1594,8 +1594,8 @@ mod tests {
     }
 
     #[test]
-    fn test_create_request_always_on_adaptive_off_effort_falls_back_to_high() -> anyhow::Result<()>
-    {
+    fn test_create_request_always_on_adaptive_off_effort_sends_the_nearest_offered_level(
+    ) -> anyhow::Result<()> {
         let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", None::<&str>)]);
         let mut model_config = ModelConfig::new("databricks-claude-fable-5");
         model_config.max_tokens = Some(4096);
@@ -1606,7 +1606,9 @@ mod tests {
         let request = create_request(&model_config, "system", &[], &[], &ImageFormat::OpenAi)?;
 
         assert_eq!(request["thinking"]["type"], "adaptive");
-        assert_eq!(request["output_config"]["effort"], "high");
+        // The catalog offers low to max for this model: `adaptive_effort_wire`
+        // sends the offered level nearest to `off`, which is `low`.
+        assert_eq!(request["output_config"]["effort"], "low");
 
         Ok(())
     }
