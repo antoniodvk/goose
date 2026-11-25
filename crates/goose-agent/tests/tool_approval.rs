@@ -7,7 +7,7 @@ use goose_agent::{
     operation::{ConversationEffect, Emitter, Operation, OperationResult, RunStatus},
     tool_approval::{
         confirmation_response_message, ApprovalDecision, ToolApproval, ToolApprovalOperation,
-        DEFAULT_DECLINED_MESSAGE,
+        DEFAULT_DECLINED_MESSAGE, TOOL_DECLINE_REASON_KEY,
     },
     tool_call_state::EXECUTABLE_KEY,
 };
@@ -488,6 +488,54 @@ async fn a_user_deny_responds_with_the_declined_message() -> Result<()> {
     assert_eq!(
         outcome.responses(),
         vec![("c".to_string(), "nope".to_string())]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_user_deny_uses_decline_reason_from_tool_meta() -> Result<()> {
+    let call_with_reason = |reason: &str| {
+        Message::assistant().with_tool_request_with_metadata(
+            "c",
+            Ok(CallToolRequestParams::new("c")),
+            None,
+            Some(json!({
+                EXECUTABLE_KEY: false,
+                TOOL_DECLINE_REASON_KEY: reason,
+            })),
+        )
+    };
+    let operation =
+        ToolApprovalOperation::new(FakeApproval::new(&[])).with_declined_message("default");
+
+    let outcome = run(
+        &operation,
+        vec![
+            kickoff(),
+            call_with_reason("use X instead"),
+            confirmation_request("c"),
+            click("c", Permission::DenyOnce),
+        ],
+    )
+    .await?;
+    assert_eq!(
+        outcome.responses(),
+        vec![("c".to_string(), "use X instead".to_string())]
+    );
+
+    let outcome = run(
+        &operation,
+        vec![
+            kickoff(),
+            call_with_reason(""),
+            confirmation_request("c"),
+            click("c", Permission::DenyOnce),
+        ],
+    )
+    .await?;
+    assert_eq!(
+        outcome.responses(),
+        vec![("c".to_string(), "default".to_string())]
     );
     Ok(())
 }

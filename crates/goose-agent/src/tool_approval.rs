@@ -15,6 +15,7 @@ use crate::operation::{
 use crate::tool_call_state::{add_error_response, mark_executable, tool_calls, ToolCallState};
 
 pub const DEFAULT_DECLINED_MESSAGE: &str = "The user declined to run this tool.";
+pub const TOOL_DECLINE_REASON_KEY: &str = "goose.decline_reason";
 
 #[derive(Debug)]
 pub enum ApprovalDecision {
@@ -86,9 +87,9 @@ impl<'a, S> ToolApprovalOperation<'a, S> {
         }
         let mut tool_responses = Message::user();
         let reason = request
-            .metadata
+            .tool_meta
             .as_ref()
-            .and_then(|meta| meta.get("goose.decline_reason"))
+            .and_then(|meta| meta.get(TOOL_DECLINE_REASON_KEY))
             .and_then(|value| value.as_str())
             .filter(|reason| !reason.is_empty())
             .unwrap_or(&self.declined_message);

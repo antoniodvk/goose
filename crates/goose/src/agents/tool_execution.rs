@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use std::path::PathBuf;
 
 use crate::agents::container::Container;
-use crate::conversation::message::{Message, ToolRequest};
+use crate::conversation::message::Message;
 use crate::mcp_utils::ToolResult;
 use rmcp::model::ServerNotification;
 
@@ -181,32 +181,7 @@ pub const TOOL_BLOCKED_REASON_KEY: &str = "goose.blocked_reason";
 
 /// Tool meta key holding the decline text the client (app) sent with the decline:
 /// the app's own reason with its instruction, or what the user wrote instead (N786).
-pub const TOOL_DECLINE_REASON_KEY: &str = "goose.decline_reason";
-
-/// Response for a declined tool call: the security block reason when an inspector
-/// blocked it, the client's decline text verbatim when it sent one (the client owns
-/// the instruction, so a user's "do X instead" is not contradicted), otherwise the
-/// user's decline.
-pub fn declined_response(request: &ToolRequest) -> String {
-    let meta = request.tool_meta.as_ref();
-    if let Some(reason) = meta
-        .and_then(|meta| meta.get(TOOL_BLOCKED_REASON_KEY))
-        .and_then(|value| value.as_str())
-    {
-        return format!(
-            "Blocked by the security check, not declined by the user. Reason: {reason}\n\
-             DO NOT attempt this tool call again or work around the block. \
-             Tell the user what was blocked and why, then STOP."
-        );
-    }
-    if let Some(reason) = meta
-        .and_then(|meta| meta.get(TOOL_DECLINE_REASON_KEY))
-        .and_then(|value| value.as_str())
-    {
-        return reason.to_string();
-    }
-    DECLINED_RESPONSE.to_string()
-}
+pub use goose_agent::tool_approval::TOOL_DECLINE_REASON_KEY;
 
 #[cfg(feature = "code-mode")]
 #[async_trait::async_trait]
