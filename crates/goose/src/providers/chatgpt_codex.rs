@@ -977,6 +977,25 @@ impl AuthProvider for ChatGptCodexAuthProvider {
     }
 }
 
+const CODEX_SESSION_ID_HEADER: &str = "session-id";
+
+fn build_codex_http_client() -> Result<reqwest::Client, ProviderError> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
+        .read_timeout(std::time::Duration::from_secs(
+            DEFAULT_PROVIDER_TIMEOUT_SECS,
+        ))
+        .build()
+        .map_err(|e| ProviderError::ExecutionError(e.to_string()))
+}
+
+fn codex_session_request_builder() -> Result<RequestBuilderDecorator> {
+    crate::session_context::session_id_request_builder_with_header_override(Some(
+        CODEX_SESSION_ID_HEADER,
+    ))
+    .map_err(anyhow::Error::from)
+}
+
 #[derive(serde::Serialize)]
 pub struct ChatGptCodexProvider {
     #[serde(skip)]
@@ -985,6 +1004,8 @@ pub struct ChatGptCodexProvider {
     name: String,
     #[serde(skip)]
     models_endpoint: String,
+    #[serde(skip)]
+    client: reqwest::Client,
     #[serde(skip)]
     request_builder: RequestBuilderDecorator,
 }
@@ -1001,12 +1022,15 @@ impl ChatGptCodexProvider {
         let auth_provider = Arc::new(ChatGptCodexAuthProvider::new(
             ChatGptCodexAuthState::instance(),
         ));
+        let client = build_codex_http_client().map_err(anyhow::Error::from)?;
+        let request_builder = codex_session_request_builder()?;
 
         let provider = Self {
             auth_provider,
             name: CHATGPT_CODEX_PROVIDER_NAME.to_string(),
             models_endpoint: CODEX_MODELS_ENDPOINT.to_string(),
-            request_builder: crate::session_context::session_id_request_builder(),
+            client,
+            request_builder,
         };
         // The effort menu reads the catalog's levels (N785): load it once per
         // process when the provider starts, as the first request would.
@@ -1047,14 +1071,8 @@ impl ChatGptCodexProvider {
             );
         }
 
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
-            .read_timeout(std::time::Duration::from_secs(
-                DEFAULT_PROVIDER_TIMEOUT_SECS,
-            ))
-            .build()
-            .map_err(|e| ProviderError::ExecutionError(e.to_string()))?;
-        let request = client
+        let request = self
+            .client
             .post(format!("{}/responses", CODEX_API_ENDPOINT))
             .header(
                 "Authorization",
@@ -1899,8 +1917,34 @@ mod tests {
             }),
             name: CHATGPT_CODEX_PROVIDER_NAME.to_string(),
             models_endpoint: format!("{}/models", server_uri),
-            request_builder: crate::session_context::session_id_request_builder(),
+            client: build_codex_http_client().unwrap(),
+            request_builder: codex_session_request_builder().unwrap(),
         }
+    }
+
+    #[tokio::test]
+    async fn codex_request_builder_sets_session_id_header() {
+        let builder = codex_session_request_builder().unwrap();
+        let client = build_codex_http_client().unwrap();
+
+        let req1 = crate::session_context::with_session_id(Some("sess-a".to_string()), async {
+            builder(client.post("https://example.invalid/responses"))
+                .unwrap()
+                .build()
+                .unwrap()
+        })
+        .await;
+        assert_eq!(req1.headers().get("session-id").unwrap(), "sess-a");
+        assert!(req1.headers().get("agent-session-id").is_none());
+
+        let req2 = crate::session_context::with_session_id(Some("sess-b".to_string()), async {
+            builder(client.post("https://example.invalid/responses"))
+                .unwrap()
+                .build()
+                .unwrap()
+        })
+        .await;
+        assert_eq!(req2.headers().get("session-id").unwrap(), "sess-b");
     }
 
     fn save_token(cache_path: &std::path::Path) {
