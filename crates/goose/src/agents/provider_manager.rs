@@ -70,11 +70,12 @@ impl ProviderManager {
             return Ok((self.shared(name, &entry).await?, false));
         }
 
-        let extensions = resolve_for_agent(EnabledExtensionsState::extensions_or_default(
+        let mut extensions = resolve_for_agent(EnabledExtensionsState::extensions_or_default(
             Some(&session.extension_data),
             Config::global(),
         ))
         .await;
+        add_session_id(&mut extensions, &session.id);
         let provider = entry
             .create_with_working_dir(extensions, session.working_dir.clone())
             .await?;
@@ -149,6 +150,22 @@ async fn resolve_for_agent(
     resolved
 }
 
+/// goose starts its own stdio extensions with the session id in `AGENT_SESSION_ID`
+/// (`ExtensionManager::start`); those an agent provider starts need it too, or a server such as
+/// `hintergrund` cannot tell which session it serves.
+fn add_session_id(extensions: &mut [crate::agents::extension::ExtensionConfig], session_id: &str) {
+    for extension in extensions {
+        if let crate::agents::extension::ExtensionConfig::External(
+            goose_agent::extension::ExtensionConfig::Stdio { envs, .. },
+        ) = extension
+        {
+            let mut env = envs.get_env();
+            env.insert("AGENT_SESSION_ID".to_string(), session_id.to_string());
+            *envs = crate::agents::extension::Envs::new(env);
+        }
+    }
+}
+
 pub fn provider_name_for(session: &Session) -> Result<String> {
     match &session.provider_name {
         Some(name) => Ok(name.clone()),
@@ -175,6 +192,7 @@ pub fn model_config_for(session: &Session) -> Result<ModelConfig> {
 mod tests {
     use super::*;
     use crate::agents::extension::ExtensionConfig;
+    use agent_client_protocol::schema::v1::{EnvVariable, McpServer};
 
     #[tokio::test]
     async fn agent_providers_get_extension_secrets_filled_in() {
@@ -196,5 +214,30 @@ mod tests {
         let json = serde_json::to_string(&servers).unwrap();
         assert!(json.contains("C314_AGENT_SECRET"), "{json}");
         assert!(json.contains("ctx7sk-test"), "{json}");
+    }
+
+    #[test]
+    fn agent_providers_get_the_session_id_in_stdio_extensions() {
+        let extension: ExtensionConfig = serde_json::from_value(serde_json::json!({
+            "type": "stdio",
+            "name": "hintergrund",
+            "cmd": "node",
+            "args": ["hintergrund-mcp.mjs"],
+            "envs": {"AGENT_SESSION_ID": "stale-session"},
+            "timeout": 300
+        }))
+        .unwrap();
+        let mut extensions = vec![extension];
+
+        add_session_id(&mut extensions, "20261125_1");
+
+        let servers = crate::acp::extension_configs_to_mcp_servers(&extensions);
+        let [McpServer::Stdio(server)] = servers.as_slice() else {
+            panic!("expected one stdio server: {servers:?}");
+        };
+        assert_eq!(
+            server.env,
+            vec![EnvVariable::new("AGENT_SESSION_ID", "20261125_1")]
+        );
     }
 }
