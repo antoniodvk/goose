@@ -433,6 +433,11 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
+        // A final output only counts after the subagent's latest kickoff (its task), see
+        // FinalOutputTool::latest_turn_output.
+        manager
+            .add_message(subagent_id, &Message::user().with_text("task"))
+            .await?;
         manager
             .add_message(
                 subagent_id,
