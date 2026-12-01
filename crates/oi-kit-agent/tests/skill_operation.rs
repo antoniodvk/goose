@@ -250,7 +250,7 @@ async fn leaves_load_skill_calls_alone_while_the_session_has_skills_off() -> Res
     let op = SkillOperation::new(Arc::new(Gated));
     let conversation = Conversation::new_unvalidated(vec![
         Message::user().with_text("use the skill"),
-        load_skill_call("skill", json!({ "name": "review" }), true),
+        load_skill_call("skill", json!({ "name": "review" })),
     ]);
 
     let off =
