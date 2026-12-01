@@ -1,0 +1,74 @@
+# Fork-only workflow: compile and test the fork-touched crates on Windows.
+# Runs on every push to update-* and fork-check-* branches (no local builds on the PC).
+name: Fork check (Windows)
+
+on:
+  push:
+    branches:
+      - 'update-*'
+      - 'fork-check-*'
+  workflow_dispatch:
+    inputs:
+      test_args:
+        description: 'Optional cargo test arguments instead of the full run (e.g. "-p goose --lib compaction")'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fork-check:
+    name: Compile and test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: windows-fork-check
+
+      - name: Setup Rust
+        shell: bash
+        run: rustup show
+
+      - name: Pick packages
+        id: pkgs
+        shell: bash
+        run: |
+          pkgs="-p goose -p goose-cli"
+          for part in agent provider-types providers; do
+            if [ -d "crates/oi-kit-$part" ]; then pkgs="$pkgs -p oi-kit-$part"; else pkgs="$pkgs -p goose-$part"; fi
+          done
+          echo "list=$pkgs" >> "$GITHUB_OUTPUT"
+
+      - name: Compile (all targets of the fork-touched crates)
+        shell: bash
+        run: cargo test --locked --no-run ${{ steps.pkgs.outputs.list }}
+
+      - name: Run tests
+        shell: bash
+        env:
+          TEST_ARGS: ${{ inputs.test_args }}
+        run: |
+          set -o pipefail
+          if [ -n "$TEST_ARGS" ]; then
+            cargo test --locked $TEST_ARGS 2>&1 | tee test-output.txt
+          else
+            cargo test --locked --no-fail-fast ${{ steps.pkgs.outputs.list }} 2>&1 | tee test-output.txt
+          fi
+
+      - name: Upload test output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: test-output
+          path: test-output.txt
+          if-no-files-found: ignore
