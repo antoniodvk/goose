@@ -19,8 +19,8 @@ use crate::plugins::{
 use crate::sources::parse_frontmatter;
 use agent_client_protocol::Error;
 use anyhow::Result;
-use goose_agent::skills::{SkillNaming, SkillRoot};
-use goose_sdk_types::custom_requests::{SourceEntry, SourceType};
+use goose_acp_types::custom_requests::{SourceEntry, SourceType};
+use oi_kit_agent::skills::{SkillNaming, SkillRoot};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -681,7 +681,7 @@ fn discover_skills_in_dirs(dirs: Vec<SkillDirectory>) -> Vec<SourceEntry> {
         writable: dir.writable,
         preserve_path: dir.preserve_path,
     });
-    goose_agent::skills::discover_skills(roots)
+    oi_kit_agent::skills::discover_skills(roots)
 }
 
 fn discover_skills_with_config(working_dir: Option<&Path>, config: &Config) -> Vec<SourceEntry> {
@@ -1672,7 +1672,7 @@ mod tests {
             },
         ];
 
-        let names: Vec<String> = goose_agent::skills::discover_skills(roots)
+        let names: Vec<String> = oi_kit_agent::skills::discover_skills(roots)
             .into_iter()
             .map(|skill| skill.name)
             .collect();

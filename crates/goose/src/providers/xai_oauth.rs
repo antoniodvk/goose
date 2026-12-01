@@ -11,9 +11,9 @@ use axum::{extract::Query, response::Html, routing::get, Router};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use goose_providers::errors::ProviderError;
-use goose_providers::model::ModelConfig;
-use goose_providers::usage::{parse_grok_billing, AccountUsage};
+use oi_kit_providers::errors::ProviderError;
+use oi_kit_providers::model::ModelConfig;
+use oi_kit_providers::usage::{parse_grok_billing, AccountUsage};
 use rmcp::model::Tool;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -734,7 +734,7 @@ fn jwt_subject(token: &str) -> Option<String> {
 }
 
 /// `GET {proxy}/billing?format=credits`; see
-/// `goose_providers::usage::parse_grok_billing` for the response sources.
+/// `oi_kit_providers::usage::parse_grok_billing` for the response sources.
 /// Not verified with goose's own token: any non-success status is reported
 /// with its code and nothing is guessed.
 async fn fetch_usage_with_token(
@@ -766,7 +766,7 @@ async fn fetch_usage_with_token(
         .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
     let response = super::openai_compatible::handle_status(response).await?;
     let payload: serde_json::Value =
-        goose_providers::http_status::read_json_response(response).await?;
+        oi_kit_providers::http_status::read_json_response(response).await?;
     parse_grok_billing(&payload)
 }
 
@@ -890,7 +890,7 @@ impl Provider for XaiOAuthProvider {
     }
 }
 
-impl goose_providers::base::ProviderDescriptor for XaiOAuthProvider {
+impl oi_kit_providers::base::ProviderDescriptor for XaiOAuthProvider {
     fn metadata() -> ProviderMetadata {
         ProviderMetadata::with_models(
             XAI_OAUTH_PROVIDER_NAME,

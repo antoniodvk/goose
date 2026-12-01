@@ -21,8 +21,8 @@ use crate::conversation::message::{ActionRequiredData, Message, MessageContent};
 use crate::permission::{Permission, PermissionConfirmation};
 use crate::providers::base::{MessageStream, PermissionRouting, Provider};
 use crate::session::{SessionManager, SessionType};
-use goose_providers::errors::ProviderError;
-use goose_providers::model::ModelConfig;
+use oi_kit_providers::errors::ProviderError;
+use oi_kit_providers::model::ModelConfig;
 
 const CALL_ID: &str = "toolu_live";
 

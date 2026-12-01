@@ -1,6 +1,6 @@
 use super::{canonicalize_or_original, SkillDirectory};
 use crate::config::paths::Paths;
-use goose_agent::skills::SkillNaming;
+use oi_kit_agent::skills::SkillNaming;
 use std::path::{Path, PathBuf};
 
 /// The chat-only skill folders when `GOOSE_CHAT_SKILLS_ONLY` is set (the App server sets it for the

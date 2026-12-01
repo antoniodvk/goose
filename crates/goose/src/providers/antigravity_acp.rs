@@ -23,7 +23,7 @@ const DEFAULT_GCP_LOCATION: &str = "global";
 
 pub struct AntigravityAcpProvider;
 
-impl goose_providers::base::ProviderDescriptor for AntigravityAcpProvider {
+impl oi_kit_providers::base::ProviderDescriptor for AntigravityAcpProvider {
     fn metadata() -> ProviderMetadata {
         ProviderMetadata::new(
             ANTIGRAVITY_ACP_PROVIDER_NAME,

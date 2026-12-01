@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
-use goose_agent::subagent::{SubagentOutcome, SubagentRunner, SubagentUpdate};
+use oi_kit_agent::subagent::{SubagentOutcome, SubagentRunner, SubagentUpdate};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;

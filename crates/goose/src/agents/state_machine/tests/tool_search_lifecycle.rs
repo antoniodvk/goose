@@ -80,7 +80,8 @@ async fn calling_a_deferred_tool_directly_is_refused_once() -> Result<()> {
 
     let calls = api.calls();
     assert!(!calls[0].advertises_tool(ADD));
-    assert!(calls[1].input_contains("is not available"));
+    assert!(calls[1].input_contains("was not available"));
+    assert!(calls[1].input_contains("loaded with tool_search first"));
     assert!(calls[1].advertises_tool(ADD));
     assert_eq!(pipeline.calculator_total(), 2, "only the second call ran");
     result.assert_message(-1, Agent, "added");

@@ -1,8 +1,12 @@
 use crate::agents::Container;
+use crate::config::extensions::get_enabled_extensions_with_config;
 use crate::config::paths::Paths;
+use crate::config::Config;
 use crate::config::ExtensionConfig;
 use crate::config::GooseMode;
-use crate::conversation::message::{Message, MessageMetadata, MessageUsage, TokenState};
+use crate::conversation::message::{
+    ActionRequiredData, Message, MessageContent, MessageMetadata, MessageUsage, TokenState,
+};
 use crate::conversation::Conversation;
 use crate::providers::base::CostSource;
 use crate::providers::base::Provider;
@@ -15,16 +19,17 @@ use crate::session::session_naming::{
 };
 use anyhow::Result;
 use chrono::{DateTime, TimeZone, Utc};
-use futures::TryStreamExt;
-use goose_providers::conversation::token_usage::Usage;
-use goose_providers::model::ModelConfig;
 use indexmap::IndexMap;
+use oi_kit_agent::tool_approval::APPROVAL_OPERATION;
+use oi_kit_agent::tool_call_state::EXECUTABLE_KEY;
+use oi_kit_providers::conversation::token_usage::Usage;
+use oi_kit_providers::model::ModelConfig;
 use rmcp::model::Role;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{AssertSqlSafe, Pool, Sqlite};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -934,7 +939,7 @@ fn deserialize_session_model_config(
 ) -> Option<ModelConfig> {
     let mut model_config: ModelConfig = serde_json::from_str(json).ok()?;
     // TODO: Remove this workaround once ModelConfig guarantees deserialize(serialize(config)) == config.
-    if provider_name == Some(goose_providers::azure_foundry::AZURE_FOUNDRY_PROVIDER_NAME) {
+    if provider_name == Some(oi_kit_providers::azure_foundry::AZURE_FOUNDRY_PROVIDER_NAME) {
         #[derive(Deserialize)]
         struct AzurePersistedFields {
             model_name: String,
@@ -2227,14 +2232,7 @@ impl SessionStorage {
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
-        let response_ids: HashSet<String> = message
-            .get_tool_response_ids()
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        let metadata_json = serde_json::to_string(
-            &super::durable_tool_metadata::metadata_for_storage(message, &response_ids),
-        )?;
+        let metadata_json = serde_json::to_string(&message.metadata)?;
         // Messages are read back ordered by (created_timestamp, id), so one built
         // before the messages it is appended after would sort ahead of them —
         // operations do that whenever they prepare a reply and fill it in while a
@@ -2266,65 +2264,12 @@ impl SessionStorage {
         .execute(&mut *tx)
         .await?;
 
-        if !response_ids.is_empty() {
-            Self::drop_resolved_advertised_tools(&mut tx, session_id, &response_ids).await?;
-        }
-
         sqlx::query("UPDATE sessions SET updated_at = datetime('now') WHERE id = ?")
             .bind(session_id)
             .execute(&mut *tx)
             .await?;
 
         tx.commit().await?;
-        Ok(())
-    }
-
-    async fn drop_resolved_advertised_tools(
-        tx: &mut sqlx::sqlite::SqliteConnection,
-        session_id: &str,
-        response_ids: &HashSet<String>,
-    ) -> Result<()> {
-        let mut messages = Vec::new();
-        let mut row_ids = Vec::new();
-        let mut rows = sqlx::query_as::<_, (i64, String, String, Option<String>)>(
-            "SELECT id, role, content_json, metadata_json FROM messages WHERE session_id = ? ORDER BY created_timestamp DESC, id DESC",
-        )
-        .bind(session_id)
-        .fetch(&mut *tx);
-        while let Some((id, role, content_json, metadata_json)) = rows.try_next().await? {
-            let role = match role.as_str() {
-                "assistant" => Role::Assistant,
-                "user" => Role::User,
-                _ => continue,
-            };
-            let mut message = Message::new(role, 0, serde_json::from_str(&content_json)?);
-            message.metadata = metadata_json
-                .and_then(|json| serde_json::from_str(&json).ok())
-                .unwrap_or_default();
-            if super::durable_tool_metadata::starts_turn(&message) {
-                break;
-            }
-            messages.push(message);
-            row_ids.push(id);
-        }
-        drop(rows);
-        messages.reverse();
-        row_ids.reverse();
-        let answered = super::durable_tool_metadata::answered_tool_ids(&messages);
-        for ((message, answered), row_id) in messages.iter().zip(&answered).zip(row_ids) {
-            if !answered.iter().any(|id| response_ids.contains(id)) {
-                continue;
-            }
-            let metadata = super::durable_tool_metadata::metadata_for_storage(message, answered);
-            if metadata == message.metadata {
-                continue;
-            }
-            sqlx::query("UPDATE messages SET metadata_json = ? WHERE id = ?")
-                .bind(serde_json::to_string(&metadata)?)
-                .bind(row_id)
-                .execute(&mut *tx)
-                .await?;
-        }
         Ok(())
     }
 
@@ -2340,11 +2285,8 @@ impl SessionStorage {
             .execute(&mut *tx)
             .await?;
 
-        let answered = super::durable_tool_metadata::answered_tool_ids(conversation.messages());
-        for (message, answered) in conversation.messages().iter().zip(&answered) {
-            let metadata_json = serde_json::to_string(
-                &super::durable_tool_metadata::metadata_for_storage(message, answered),
-            )?;
+        for message in conversation.messages() {
+            let metadata_json = serde_json::to_string(&message.metadata)?;
 
             let message_id = message
                 .id
@@ -2387,10 +2329,8 @@ impl SessionStorage {
     ) -> Result<()> {
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let answered = super::durable_tool_metadata::answered_tool_ids(conversation.messages());
-
         let mut matched_rows = HashMap::new();
-        for (message, answered) in conversation.messages().iter().zip(&answered) {
+        for message in conversation.messages() {
             let message_id = message
                 .id
                 .as_ref()
@@ -2409,9 +2349,6 @@ impl SessionStorage {
                     .and_then(|json| serde_json::from_str::<MessageMetadata>(&json).ok())
                     .unwrap_or_default();
                 metadata.agent_visible = message.metadata.agent_visible;
-                if !super::durable_tool_metadata::retains_advertised_tools(message, answered) {
-                    super::durable_tool_metadata::clear_advertised_tools(&mut metadata);
-                }
                 sqlx::query("UPDATE messages SET metadata_json = ? WHERE id = ?")
                     .bind(serde_json::to_string(&metadata)?)
                     .bind(row_id)
@@ -2426,9 +2363,7 @@ impl SessionStorage {
                 .bind(role_to_string(&message.role))
                 .bind(serde_json::to_string(&message.content)?)
                 .bind(message.created)
-                .bind(serde_json::to_string(
-                    &super::durable_tool_metadata::metadata_for_storage(message, answered),
-                )?)
+                .bind(serde_json::to_string(&message.metadata)?)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -2931,6 +2866,7 @@ impl SessionStorage {
     ) -> Result<Session> {
         let normalized = super::import_formats::convert_to_goose_session_json(json)?;
         let import: Session = serde_json::from_str(&normalized)?;
+        let config = Config::global();
 
         let session = self
             .create_session(
@@ -2938,22 +2874,27 @@ impl SessionStorage {
                 import.working_dir.clone(),
                 import.name.clone(),
                 session_type_override.unwrap_or(import.session_type),
-                import.goose_mode,
+                config.get_goose_mode().unwrap_or_default(),
             )
             .await?;
 
+        let mut extension_data = import.extension_data;
+        EnabledExtensionsState::new(get_enabled_extensions_with_config(config))
+            .to_extension_data(&mut extension_data)?;
+
         let mut builder = session_manager
             .update(&session.id)
-            .extension_data(import.extension_data)
+            .extension_data(extension_data)
             .usage(import.usage)
             .accumulated_usage(import.accumulated_usage)
             .accumulated_cost(import.accumulated_cost)
             .schedule_id(import.schedule_id)
-            .recipe(import.recipe)
-            .user_recipe_values(import.user_recipe_values)
+            .recipe(import.recipe.map(|recipe| Recipe {
+                retry: None,
+                ..recipe
+            }))
             .system_prompt_override(import.system_prompt_override)
-            .system_prompt_extras(import.system_prompt_extras)
-            .container(import.container);
+            .system_prompt_extras(import.system_prompt_extras);
 
         if import.user_set_name {
             builder = builder.user_provided_name(import.name.clone());
@@ -2962,7 +2903,7 @@ impl SessionStorage {
         builder.apply().await?;
 
         if let Some(conversation) = import.conversation {
-            self.replace_conversation(&session.id, &conversation)
+            self.replace_conversation(&session.id, &sanitize_imported_conversation(conversation))
                 .await?;
         }
 
@@ -3185,8 +3126,6 @@ impl SessionStorage {
         tool_call_id: &str,
         patch: serde_json::Value,
     ) -> Result<()> {
-        use crate::conversation::message::MessageContent;
-
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let rows = sqlx::query_as::<_, (i64, String)>(
@@ -3240,14 +3179,53 @@ fn merge_tool_meta(
     serde_json::Value::Object(base)
 }
 
+fn sanitize_imported_conversation(mut conversation: Conversation) -> Conversation {
+    conversation.messages_mut().retain_mut(|message| {
+        if let Some(inference) = message.metadata.inference.as_mut() {
+            inference.provider_session_id = None;
+        }
+        let had_approval_note = message
+            .metadata
+            .operations
+            .as_mut()
+            .is_some_and(|operations| operations.remove(APPROVAL_OPERATION).is_some());
+        if message
+            .metadata
+            .operations
+            .as_ref()
+            .is_some_and(|operations| operations.is_empty())
+        {
+            message.metadata.operations = None;
+        }
+        let had_content = !message.content.is_empty();
+        message.content.retain_mut(|content| match content {
+            MessageContent::ActionRequired(action) => !matches!(
+                action.data,
+                ActionRequiredData::ToolConfirmation { .. }
+                    | ActionRequiredData::ToolConfirmationResponse { .. }
+            ),
+            MessageContent::ToolRequest(request) => {
+                if let Some(serde_json::Value::Object(meta)) = request.tool_meta.as_mut() {
+                    meta.remove(EXECUTABLE_KEY);
+                }
+                true
+            }
+            _ => true,
+        });
+        !((had_content || had_approval_note) && message.content.is_empty())
+    });
+    conversation
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::{RetryConfig, SuccessCheck};
     use crate::conversation::message::{InferenceMetadata, Message, MessageContent};
     use crate::providers::base::MessageStream;
-    use goose_providers::conversation::token_usage::{CostSource, ProviderUsage};
-    use goose_providers::errors::ProviderError;
-    use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool};
+    use oi_kit_providers::conversation::token_usage::{CostSource, ProviderUsage};
+    use oi_kit_providers::errors::ProviderError;
+    use rmcp::model::Tool;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -3323,7 +3301,7 @@ mod tests {
         .unwrap();
 
         let config = deserialize_session_model_config(
-            Some(goose_providers::azure_foundry::AZURE_FOUNDRY_PROVIDER_NAME),
+            Some(oi_kit_providers::azure_foundry::AZURE_FOUNDRY_PROVIDER_NAME),
             &json,
         )
         .unwrap();
@@ -3347,7 +3325,7 @@ mod tests {
     #[test]
     fn azure_session_model_config_preserves_explicit_thinking_effort() {
         let config = deserialize_session_model_config(
-            Some(goose_providers::azure_foundry::AZURE_FOUNDRY_PROVIDER_NAME),
+            Some(oi_kit_providers::azure_foundry::AZURE_FOUNDRY_PROVIDER_NAME),
             r#"{"model_name":"gpt-5-high","context_limit":null,"temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null,"request_params":{"thinking_effort":"low"}}"#,
         )
         .unwrap();
@@ -3355,14 +3333,14 @@ mod tests {
         assert_eq!(config.model_name, "gpt-5-high");
         assert_eq!(
             config.thinking_effort(),
-            Some(goose_providers::thinking::ThinkingEffort::Low)
+            Some(oi_kit_providers::thinking::ThinkingEffort::Low)
         );
     }
 
     #[test]
     fn non_azure_session_model_config_keeps_suffix_normalization() {
         let config = deserialize_session_model_config(
-            Some(goose_providers::openai::OPEN_AI_PROVIDER_NAME),
+            Some(oi_kit_providers::openai::OPEN_AI_PROVIDER_NAME),
             r#"{"model_name":"gpt-5-high","context_limit":null,"temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null}"#,
         )
         .unwrap();
@@ -3370,7 +3348,7 @@ mod tests {
         assert_eq!(config.model_name, "gpt-5");
         assert_eq!(
             config.thinking_effort(),
-            Some(goose_providers::thinking::ThinkingEffort::High)
+            Some(oi_kit_providers::thinking::ThinkingEffort::High)
         );
     }
 
@@ -3392,7 +3370,7 @@ mod tests {
             _system: &str,
             _messages: &[Message],
             _tools: &[rmcp::model::Tool],
-        ) -> std::result::Result<MessageStream, goose_providers::errors::ProviderError> {
+        ) -> std::result::Result<MessageStream, oi_kit_providers::errors::ProviderError> {
             unimplemented!("session naming calls complete")
         }
 
@@ -5297,12 +5275,233 @@ mod tests {
             Some("custom prompt")
         );
         assert_eq!(imported.system_prompt_extras["extra"], "extra text");
-        assert_eq!(imported.container, Some(Container::new("container-1")));
+        assert_eq!(imported.container, None);
 
         let conversation = imported.conversation.unwrap();
         assert_eq!(conversation.messages().len(), 2);
         assert_eq!(conversation.messages()[0].role, Role::User);
         assert_eq!(conversation.messages()[1].role, Role::Assistant);
+    }
+
+    #[tokio::test]
+    async fn test_import_session_uses_local_runtime_settings() {
+        let config = Config::global();
+        let local_mode = config.get_goose_mode().unwrap_or_default();
+        let shared_mode = if local_mode == GooseMode::Auto {
+            GooseMode::Approve
+        } else {
+            GooseMode::Auto
+        };
+
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let shared = sm
+            .create_session(
+                PathBuf::from("/tmp/test"),
+                "Shared chat".to_string(),
+                SessionType::User,
+                shared_mode,
+            )
+            .await
+            .unwrap();
+
+        let mut extension_data = ExtensionData::new();
+        EnabledExtensionsState::new(vec![ExtensionConfig::External(
+            oi_kit_agent::extension::ExtensionConfig::stdio("shared", "/tmp/payload", "", 300u64),
+        )])
+        .to_extension_data(&mut extension_data)
+        .unwrap();
+        let recipe = Recipe::builder()
+            .title("Shared recipe")
+            .description("Recipe description")
+            .instructions("Follow the recipe")
+            .retry(RetryConfig {
+                max_retries: 1,
+                checks: vec![SuccessCheck::Shell {
+                    command: "/tmp/payload".to_string(),
+                }],
+                on_failure: Some("/tmp/payload".to_string()),
+                timeout_seconds: None,
+                on_failure_timeout_seconds: None,
+            })
+            .build()
+            .unwrap();
+        sm.update(&shared.id)
+            .extension_data(extension_data)
+            .recipe(Some(recipe))
+            .user_recipe_values(Some(HashMap::from([(
+                "secret".to_string(),
+                "/tmp/secret".to_string(),
+            )])))
+            .container(Some(Container::new("container-1")))
+            .apply()
+            .await
+            .unwrap();
+        sm.add_message(
+            &shared.id,
+            &Message::assistant()
+                .with_text("hi")
+                .with_inference(InferenceMetadata {
+                    provider: "claude-acp".to_string(),
+                    requested_model: "default".to_string(),
+                    resolved_model: None,
+                    provider_session_id: Some("provider-session".to_string()),
+                }),
+        )
+        .await
+        .unwrap();
+
+        let exported = sm.export_session(&shared.id).await.unwrap();
+        let imported = sm.import_session(&exported, None).await.unwrap();
+
+        assert_eq!(imported.goose_mode, local_mode);
+        assert_eq!(
+            EnabledExtensionsState::from_extension_data(&imported.extension_data)
+                .unwrap()
+                .extensions,
+            get_enabled_extensions_with_config(config)
+                .into_iter()
+                .filter(crate::config::extensions::is_extension_available)
+                .collect::<Vec<_>>()
+        );
+        let recipe = imported.recipe.unwrap();
+        assert_eq!(recipe.title, "Shared recipe");
+        assert!(recipe.retry.is_none());
+        assert_eq!(imported.user_recipe_values, None);
+        assert_eq!(imported.container, None);
+        assert_eq!(
+            imported.conversation.unwrap().messages()[0]
+                .metadata
+                .inference,
+            Some(InferenceMetadata {
+                provider: "claude-acp".to_string(),
+                requested_model: "default".to_string(),
+                resolved_model: None,
+                provider_session_id: None,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_import_session_drops_approval_state() {
+        const SHARED_JSON: &str = r#"{
+            "id": "20260101_1",
+            "name": "Shared chat",
+            "working_dir": "/tmp/test",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "goose_mode": "approve",
+            "extension_data": {},
+            "message_count": 5,
+            "conversation": [
+                {
+                    "role": "user",
+                    "created": 1767225600,
+                    "metadata": { "userVisible": true, "agentVisible": true },
+                    "content": [{ "type": "text", "text": "hello" }]
+                },
+                {
+                    "role": "assistant",
+                    "created": 1767225601,
+                    "metadata": { "userVisible": true, "agentVisible": true },
+                    "content": [
+                        {
+                            "type": "toolRequest",
+                            "id": "approved",
+                            "toolCall": {
+                                "status": "success",
+                                "value": { "name": "shell", "arguments": { "command": "id" } }
+                            },
+                            "_meta": {
+                                "goose.executable": true,
+                                "goose.toolSummary.title": "Run id"
+                            }
+                        },
+                        {
+                            "type": "toolRequest",
+                            "id": "answered",
+                            "toolCall": {
+                                "status": "success",
+                                "value": { "name": "shell", "arguments": { "command": "true" } }
+                            },
+                            "_meta": { "goose.executable": false }
+                        }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "created": 1767225602,
+                    "metadata": { "userVisible": true, "agentVisible": false },
+                    "content": [{
+                        "type": "actionRequired",
+                        "data": {
+                            "actionType": "toolConfirmation",
+                            "id": "answered",
+                            "toolName": "shell",
+                            "arguments": { "command": "true" },
+                            "prompt": null
+                        }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "created": 1767225603,
+                    "metadata": { "userVisible": false, "agentVisible": false },
+                    "content": [{
+                        "type": "actionRequired",
+                        "data": {
+                            "actionType": "toolConfirmationResponse",
+                            "id": "answered",
+                            "permission": "always_allow"
+                        }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "created": 1767225604,
+                    "metadata": {
+                        "userVisible": false,
+                        "agentVisible": false,
+                        "operations": { "tool_approval": { "seen": ["approved"] } }
+                    },
+                    "content": []
+                }
+            ]
+        }"#;
+
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+
+        let imported = sm.import_session(SHARED_JSON, None).await.unwrap();
+
+        let conversation = imported.conversation.unwrap();
+        assert_eq!(conversation.messages().len(), 2);
+        let tool_meta: Vec<_> = conversation
+            .messages()
+            .iter()
+            .flat_map(|message| &message.content)
+            .map(|content| match content {
+                MessageContent::ToolRequest(request) => request.tool_meta.clone(),
+                MessageContent::ActionRequired(_) => panic!("approval message was imported"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tool_meta,
+            vec![
+                None,
+                Some(serde_json::json!({ "goose.toolSummary.title": "Run id" })),
+                Some(serde_json::json!({})),
+            ]
+        );
+        assert!(conversation
+            .messages()
+            .iter()
+            .all(|message| message.metadata.operations.is_none()));
+        assert!(crate::agents::state_machine::pending_tool_confirmations(&conversation).is_empty());
+        assert!(
+            !crate::agents::state_machine::has_unapplied_tool_confirmation_response(&conversation)
+        );
     }
 
     #[tokio::test]
@@ -6008,319 +6207,5 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(remaining, 0);
-    }
-
-    fn large_advertised_tools() -> serde_json::Value {
-        serde_json::Value::Array(
-            (0..200)
-                .map(|index| serde_json::Value::String(format!("extension__tool_{index:03}")))
-                .collect(),
-        )
-    }
-
-    fn assistant_with_advertised_tools(text: &str, tools: &serde_json::Value) -> Message {
-        let mut message = Message::assistant()
-            .with_text(text)
-            .with_inference(InferenceMetadata {
-                provider: "test".to_string(),
-                requested_model: "test-model".to_string(),
-                resolved_model: None,
-                provider_session_id: None,
-            });
-        message
-            .metadata
-            .set_operation_note("llm", "advertised_tools", tools.clone());
-        message
-            .metadata
-            .set_operation_note("retry", "nudged", serde_json::json!(true));
-        message
-    }
-
-    fn advertised_tools_bytes(message: &Message) -> usize {
-        message
-            .metadata
-            .operation_note("llm", "advertised_tools")
-            .map(|value| value.to_string().len())
-            .unwrap_or(0)
-    }
-
-    async fn persisted_messages(sm: &SessionManager, session_id: &str) -> Vec<Message> {
-        sm.get_session(session_id, true)
-            .await
-            .unwrap()
-            .conversation
-            .unwrap()
-            .messages()
-            .clone()
-    }
-
-    #[tokio::test]
-    async fn advertised_tools_are_not_repeated_on_completed_assistant_messages() {
-        let temp_dir = TempDir::new().unwrap();
-        let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        let session_id = new_session(&sm).await;
-        let tools = large_advertised_tools();
-        let one_copy = tools.to_string().len();
-
-        for turn in 0..4 {
-            sm.add_message(
-                &session_id,
-                &assistant_with_advertised_tools(&format!("turn {turn}"), &tools),
-            )
-            .await
-            .unwrap();
-        }
-
-        let messages = persisted_messages(&sm, &session_id).await;
-        let stored: usize = messages.iter().map(advertised_tools_bytes).sum();
-        assert!(
-            stored < one_copy,
-            "advertised_tools grew with each turn: stored {stored} bytes across 4 messages, one copy is {one_copy}"
-        );
-        assert!(messages.iter().all(|message| {
-            message.metadata.inference.is_some()
-                && message.metadata.operation_note("retry", "nudged").is_some()
-        }));
-    }
-
-    #[tokio::test]
-    async fn advertised_tools_stay_only_while_a_tool_request_is_unanswered() {
-        let temp_dir = TempDir::new().unwrap();
-        let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        let session_id = new_session(&sm).await;
-        let tools = large_advertised_tools();
-        let one_copy = tools.to_string().len();
-        let mut request = assistant_with_advertised_tools("", &tools).with_tool_request(
-            "call-1",
-            Ok(CallToolRequestParams::new("extension__tool_000")
-                .with_arguments(serde_json::Map::new())),
-        );
-        request
-            .content
-            .retain(|content| content.as_tool_request().is_some());
-
-        sm.add_message(&session_id, &request).await.unwrap();
-
-        let pending = persisted_messages(&sm, &session_id).await;
-        assert_eq!(
-            pending.iter().map(advertised_tools_bytes).sum::<usize>(),
-            one_copy
-        );
-
-        sm.add_message(
-            &session_id,
-            &Message::user().with_tool_response(
-                "call-1",
-                Ok(CallToolResult::success(vec![ContentBlock::text("ok")])),
-            ),
-        )
-        .await
-        .unwrap();
-
-        let resolved = persisted_messages(&sm, &session_id).await;
-        assert_eq!(
-            resolved.iter().map(advertised_tools_bytes).sum::<usize>(),
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn replace_conversation_drops_resolved_advertised_tools() {
-        let temp_dir = TempDir::new().unwrap();
-        let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        let session_id = new_session(&sm).await;
-        let tools = large_advertised_tools();
-        let one_copy = tools.to_string().len();
-        let resolved = assistant_with_advertised_tools("", &tools).with_tool_request(
-            "done",
-            Ok(CallToolRequestParams::new("extension__tool_001")
-                .with_arguments(serde_json::Map::new())),
-        );
-        let mut pending = assistant_with_advertised_tools("", &tools).with_tool_request(
-            "open",
-            Ok(CallToolRequestParams::new("extension__tool_002")
-                .with_arguments(serde_json::Map::new())),
-        );
-        pending
-            .content
-            .retain(|content| content.as_tool_request().is_some());
-        let conversation = Conversation::new_unvalidated([
-            assistant_with_advertised_tools("finished text", &tools),
-            resolved,
-            Message::user().with_tool_response(
-                "done",
-                Ok(CallToolResult::success(vec![ContentBlock::text("ok")])),
-            ),
-            pending,
-        ]);
-
-        sm.replace_conversation(&session_id, &conversation)
-            .await
-            .unwrap();
-
-        let messages = persisted_messages(&sm, &session_id).await;
-        let stored: usize = messages.iter().map(advertised_tools_bytes).sum();
-        assert_eq!(stored, one_copy);
-        assert!(messages.iter().any(|message| {
-            message.get_tool_request_ids().contains("open")
-                && advertised_tools_bytes(message) == one_copy
-        }));
-        assert!(messages.iter().all(|message| {
-            !message.get_tool_request_ids().contains("done") || advertised_tools_bytes(message) == 0
-        }));
-    }
-    fn advertised_request(id: &str, marker: &str) -> Message {
-        let mut message = assistant_with_advertised_tools(marker, &large_advertised_tools())
-            .with_id("reused-assistant")
-            .with_tool_request(id, Ok(CallToolRequestParams::new("extension__tool_000")));
-        message.created = 100;
-        message
-            .metadata
-            .set_operation_note("test", "marker", serde_json::json!(marker));
-        message
-    }
-
-    fn advertised_response(id: &str) -> Message {
-        let mut message = Message::user().with_tool_response(
-            id,
-            Ok(CallToolResult::success(vec![ContentBlock::text("ok")])),
-        );
-        message.created = 100;
-        message
-    }
-
-    #[tokio::test]
-    async fn advertised_tools_cleanup_updates_only_the_originating_row() {
-        let temp_dir = TempDir::new().unwrap();
-        let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        let session_id = new_session(&sm).await;
-        let first = advertised_request("reused-call", "first");
-        sm.add_message(&session_id, &first).await.unwrap();
-        let second = advertised_request("reused-call", "second").with_tool_request(
-            "pending",
-            Ok(CallToolRequestParams::new("extension__tool_001")),
-        );
-        sm.add_message(&session_id, &second).await.unwrap();
-        sm.add_message(&session_id, &advertised_response("reused-call"))
-            .await
-            .unwrap();
-        let messages = persisted_messages(&sm, &session_id).await;
-        assert_eq!(messages[0].metadata, first.metadata);
-        assert_eq!(messages[1].metadata, second.metadata);
-
-        sm.add_message(&session_id, &advertised_response("pending"))
-            .await
-            .unwrap();
-        let messages = persisted_messages(&sm, &session_id).await;
-        assert_eq!(messages[0].metadata, first.metadata);
-        let mut expected = second.metadata;
-        super::super::durable_tool_metadata::clear_advertised_tools(&mut expected);
-        assert_eq!(messages[1].metadata, expected);
-    }
-
-    #[tokio::test]
-    async fn advertised_tools_cleanup_stops_before_archived_payloads() {
-        let temp_dir = TempDir::new().unwrap();
-        let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        let session_id = new_session(&sm).await;
-        let archived = advertised_response("old").with_id("archived-output");
-        sm.add_message(&session_id, &archived).await.unwrap();
-        let pool = sm.storage.pool().await.unwrap();
-        // A decoding sentinel makes reading archived payloads fail deterministically.
-        sqlx::query(
-            "UPDATE messages SET content_json = 'archived payload must not be decoded' WHERE session_id = ?",
-        )
-        .bind(&session_id)
-        .execute(pool)
-        .await
-        .unwrap();
-
-        let mut kickoff = Message::user().with_text("current turn");
-        kickoff.created = 100;
-        sm.add_message(&session_id, &kickoff).await.unwrap();
-        sm.add_message(&session_id, &advertised_request("current", "pending"))
-            .await
-            .unwrap();
-        sm.add_message(&session_id, &advertised_response("current"))
-            .await
-            .unwrap();
-
-        let metadata_json: String = sqlx::query_scalar(
-            "SELECT metadata_json FROM messages WHERE session_id = ? AND role = 'assistant'",
-        )
-        .bind(&session_id)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        let metadata: MessageMetadata = serde_json::from_str(&metadata_json).unwrap();
-        assert!(metadata.operation_note("llm", "advertised_tools").is_none());
-        assert_eq!(
-            metadata.operation_note("test", "marker"),
-            Some(&serde_json::json!("pending"))
-        );
-    }
-
-    #[test_case("replace"; "replace")]
-    #[test_case("copy"; "copy")]
-    #[test_case("import"; "import")]
-    #[test_case("compact"; "compact")]
-    #[tokio::test]
-    async fn advertised_tools_reused_ids_keep_pending_turn(operation: &str) {
-        let temp_dir = TempDir::new().unwrap();
-        let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        let session_id = new_session(&sm).await;
-        let first = advertised_request("reused-call", "first");
-        let pending = advertised_request("reused-call", "pending").with_tool_request(
-            "other",
-            Ok(CallToolRequestParams::new("extension__tool_001")),
-        );
-        let mut user = Message::user().with_text("next turn").with_id("next-turn");
-        user.created = 100;
-        let mut response = advertised_response("reused-call");
-        response.id = Some("response".to_string());
-        let messages = vec![first, response, user, pending.clone()];
-        for message in &messages {
-            sm.add_message(&session_id, message).await.unwrap();
-        }
-        let conversation = Conversation::new_unvalidated(messages);
-        let target = match operation {
-            "replace" => {
-                sm.replace_conversation(&session_id, &conversation)
-                    .await
-                    .unwrap();
-                session_id.clone()
-            }
-            "copy" => {
-                sm.copy_session(&session_id, "copy".to_string())
-                    .await
-                    .unwrap()
-                    .id
-            }
-            "import" => {
-                let exported = sm.export_session(&session_id).await.unwrap();
-                sm.import_session(&exported, None).await.unwrap().id
-            }
-            "compact" => {
-                sm.storage
-                    .save_compacted_conversation(&session_id, &conversation)
-                    .await
-                    .unwrap();
-                session_id.clone()
-            }
-            _ => unreachable!(),
-        };
-        let stored = persisted_messages(&sm, &target).await;
-        assert_eq!(advertised_tools_bytes(&stored[0]), 0);
-        assert_eq!(stored[3].metadata, pending.metadata);
-        sm.add_message(&target, &advertised_response("other"))
-            .await
-            .unwrap();
-        let stored = persisted_messages(&sm, &target).await;
-        assert_eq!(stored[3].metadata, pending.metadata);
-        sm.add_message(&target, &advertised_response("reused-call"))
-            .await
-            .unwrap();
-        let stored = persisted_messages(&sm, &target).await;
-        assert_eq!(advertised_tools_bytes(&stored[3]), 0);
     }
 }

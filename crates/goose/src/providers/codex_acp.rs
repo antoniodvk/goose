@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_providers::errors::ProviderError;
-use goose_providers::usage::AccountUsage;
+use oi_kit_providers::errors::ProviderError;
+use oi_kit_providers::usage::AccountUsage;
 
 use crate::acp::{
     extension_configs_to_mcp_servers, AcpProvider, AcpProviderConfig, ACP_CURRENT_MODEL,
@@ -24,7 +24,7 @@ const CODEX_ACP_DOC_URL: &str = "https://github.com/agentclientprotocol/codex-ac
 
 pub struct CodexAcpProvider;
 
-impl goose_providers::base::ProviderDescriptor for CodexAcpProvider {
+impl oi_kit_providers::base::ProviderDescriptor for CodexAcpProvider {
     fn metadata() -> ProviderMetadata {
         ProviderMetadata::new(
             CODEX_ACP_PROVIDER_NAME,

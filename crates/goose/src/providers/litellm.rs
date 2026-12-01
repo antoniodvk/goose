@@ -1,10 +1,10 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use goose_providers::cache_semantics::apply_chat_payload_breakpoints;
-use goose_providers::conversation::token_usage::ProviderUsage;
-use goose_providers::errors::ProviderError;
-use goose_providers::images::ImageFormat;
+use oi_kit_providers::cache_semantics::apply_chat_payload_breakpoints;
+use oi_kit_providers::conversation::token_usage::ProviderUsage;
+use oi_kit_providers::errors::ProviderError;
+use oi_kit_providers::images::ImageFormat;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -20,8 +20,8 @@ use super::openai_compatible::{
 use super::retry::ProviderRetry;
 use super::utils::get_model;
 use crate::conversation::message::Message;
-use goose_providers::model::ModelConfig;
-use goose_providers::request_log::{start_log, LoggerHandleExt};
+use oi_kit_providers::model::ModelConfig;
+use oi_kit_providers::request_log::{start_log, LoggerHandleExt};
 use rmcp::model::Tool;
 
 const LITELLM_PROVIDER_NAME: &str = "litellm";
@@ -215,7 +215,7 @@ impl LiteLLMProvider {
     }
 }
 
-impl goose_providers::base::ProviderDescriptor for LiteLLMProvider {
+impl oi_kit_providers::base::ProviderDescriptor for LiteLLMProvider {
     fn metadata() -> ProviderMetadata {
         ProviderMetadata::new(
             LITELLM_PROVIDER_NAME,
@@ -294,7 +294,7 @@ impl LiteLLMProvider {
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<Value> {
-        goose_providers::formats::openai::create_request(
+        oi_kit_providers::formats::openai::create_request(
             model_config,
             system,
             messages,
@@ -315,7 +315,7 @@ impl Provider for LiteLLMProvider {
     /// itself (N864, like N783).
     fn declared_reasoning_efforts(&self, model_name: &str) -> Option<Vec<String>> {
         let model_config = ModelConfig::new(model_name).with_canonical_limits(&self.name);
-        Some(goose_providers::formats::openai::reasoning_efforts_sent(
+        Some(oi_kit_providers::formats::openai::reasoning_efforts_sent(
             &model_config,
             |config| self.request_payload(config, "", &[], &[]).ok(),
         ))
@@ -326,7 +326,7 @@ impl Provider for LiteLLMProvider {
         model: &str,
         override_limit: Option<usize>,
     ) -> Option<usize> {
-        goose_providers::context_limit::ContextLimitResolver::new(&self.name)
+        oi_kit_providers::context_limit::ContextLimitResolver::new(&self.name)
             .resolve_known(model, override_limit, || async {
                 Ok(self
                     .get_or_fetch_models()
@@ -388,8 +388,8 @@ impl Provider for LiteLLMProvider {
                 let _ = log.error(error);
             })?;
 
-        let message = goose_providers::formats::openai::response_to_message(&response)?;
-        let usage = goose_providers::formats::openai::get_usage(&response);
+        let message = oi_kit_providers::formats::openai::response_to_message(&response)?;
+        let usage = oi_kit_providers::formats::openai::get_usage(&response);
         let response_model = get_model(&response);
         log.write(&response, Some(&usage))?;
         let provider_usage = ProviderUsage::new(response_model, usage);
@@ -423,7 +423,7 @@ fn parse_custom_headers(headers_str: String) -> HashMap<String, String> {
 mod tests {
     use super::*;
     use futures::StreamExt;
-    use goose_providers::request_log::{install_logger, RequestLogHandle, RequestLogger};
+    use oi_kit_providers::request_log::{install_logger, RequestLogHandle, RequestLogger};
     use serde_json::json;
     use std::sync::{Mutex, Once};
     use wiremock::matchers::{method, path};
@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn streaming_config_defaults_to_true() {
-        let metadata = <LiteLLMProvider as goose_providers::base::ProviderDescriptor>::metadata();
+        let metadata = <LiteLLMProvider as oi_kit_providers::base::ProviderDescriptor>::metadata();
         let key = metadata
             .config_keys
             .iter()
@@ -653,7 +653,7 @@ mod tests {
 
         assert_eq!(
             provider.get_context_limit("unknown-model", None).await,
-            goose_providers::model::DEFAULT_CONTEXT_LIMIT
+            oi_kit_providers::model::DEFAULT_CONTEXT_LIMIT
         );
         assert!(matches!(
             provider.cached_model_info.lock().await.as_ref(),
@@ -661,7 +661,7 @@ mod tests {
         ));
         assert_eq!(
             provider.get_context_limit("unknown-model", None).await,
-            goose_providers::model::DEFAULT_CONTEXT_LIMIT
+            oi_kit_providers::model::DEFAULT_CONTEXT_LIMIT
         );
     }
 

@@ -4,11 +4,11 @@ use serde_json::Value;
 
 use super::calculator_extension::{value, ADD};
 use super::pipeline::{test_pipeline, MessageKind::Agent, MessageKind::ToolResponse, MAX_TURNS};
-use crate::agents::final_output_tool::{FINAL_OUTPUT_NOT_ALONE_MESSAGE, FINAL_OUTPUT_TOOL_NAME};
-use crate::agents::state_machine::ops_remaining_tool_calls::UNCLAIMED_TOOL_ERROR;
 use crate::config::permission::PermissionLevel;
 use crate::config::GooseMode;
 use crate::conversation::message::{Message, MessageContent, SystemNotificationType};
+use oi_kit_agent::final_output::FINAL_OUTPUT_NOT_ALONE_MESSAGE;
+use oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME;
 
 pub(in crate::agents::state_machine) struct HookTestEnv {
     _temp_dir: tempfile::TempDir,
@@ -660,19 +660,19 @@ async fn pre_tool_use_result_reports_unevaluated_when_the_only_hook_exits_withou
 }
 
 /// Builds a recipe whose structured response forces the model through
-/// `recipe__final_output`, which `FinalOutputOperation` executes itself rather than
-/// handing to `ToolExecutionOperation`.
+/// `final_output`, which `FinalOutputOperation` executes itself rather than
+/// handing to `ExtensionOperation`.
 fn final_output_recipe() -> crate::recipe::Recipe {
     crate::recipe::Recipe::builder()
         .title("Hook parity recipe")
         .description("Exercises the final-output hook lifecycle")
         .instructions("Return a structured answer")
         .response(crate::recipe::Response {
-            json_schema: Some(serde_json::json!({
+            json_schema: serde_json::json!({
                 "type": "object",
                 "properties": { "answer": { "type": "string" } },
                 "required": ["answer"]
-            })),
+            }),
         })
         .build()
         .expect("valid recipe")
@@ -741,6 +741,10 @@ async fn final_output_beside_another_call_is_rejected_until_called_alone() -> Re
         .payloads("pre.log")
         .iter()
         .all(|payload| payload["tool_name"] != FINAL_OUTPUT_TOOL_NAME));
+    let posts = env.payloads("post.log");
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0]["tool_call_id"], "side-effect");
+    assert!(env.payloads("postfail.log").is_empty());
     Ok(())
 }
 
@@ -792,7 +796,7 @@ async fn rejected_final_output_after_a_stop_hook_block_does_not_reshow_the_block
 
 /// Writes a skill `SkillOperation` can load, and returns the tool arguments that
 /// load it. `load_skill` is executed by `SkillOperation`, which is registered
-/// ahead of `ToolExecutionOperation`, so it never reaches the hook wrapper.
+/// ahead of `ExtensionOperation`, so it never reaches the hook wrapper.
 fn install_skill(working_dir: &std::path::Path) -> serde_json::Value {
     let skill_dir = working_dir.join(".agents/skills/review");
     std::fs::create_dir_all(&skill_dir).expect("skill dir");
@@ -952,21 +956,6 @@ async fn unadvertised_inactive_final_output_skips_hooks() -> Result<()> {
 
     result.assert_message(-2, ToolResponse, "not available");
     assert!(env.payloads("postfail.log").is_empty());
-    let response_metadata = result
-        .conversation()
-        .messages()
-        .iter()
-        .flat_map(|message| &message.content)
-        .find_map(|content| match content {
-            MessageContent::ToolResponse(response) => response.metadata.as_ref(),
-            _ => None,
-        });
-    assert!(response_metadata.is_some_and(|metadata| {
-        metadata
-            .get(UNCLAIMED_TOOL_ERROR)
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-    }));
     Ok(())
 }
 
@@ -1035,7 +1024,11 @@ async fn unadvertised_unknown_tool_is_not_intercepted_by_hooks() -> Result<()> {
     assert!(env.payloads("result.log").is_empty());
     assert!(env.payloads("post.log").is_empty());
     assert!(env.payloads("postfail.log").is_empty());
-    result.assert_message(-2, ToolResponse, "Tool 'missing__tool' is not available.");
+    result.assert_message(
+        -2,
+        ToolResponse,
+        "Tool 'missing__tool' was not available in this request.",
+    );
     Ok(())
 }
 
@@ -1064,7 +1057,11 @@ async fn unadvertised_unknown_tool_skips_permission_and_tool_hooks() -> Result<(
 
     let result = pipeline.run(["try the missing tool"]).await?;
 
-    result.assert_message(-2, ToolResponse, "Tool 'missing__tool' is not available.");
+    result.assert_message(
+        -2,
+        ToolResponse,
+        "Tool 'missing__tool' was not available in this request.",
+    );
     assert!(env.payloads("pre.log").is_empty());
     assert!(env.payloads("result.log").is_empty());
     assert!(env.payloads("post.log").is_empty());
@@ -1349,23 +1346,6 @@ async fn pre_tool_denial_answers_an_unclaimed_call_with_the_hook_reason() -> Res
     let result = pipeline.run([BANG_COMMAND_NO_TOOL_RUNS]).await?;
 
     result.assert_message(-1, ToolResponse, "blocked by test policy");
-    let response = result
-        .session
-        .conversation
-        .as_ref()
-        .unwrap()
-        .messages()
-        .iter()
-        .flat_map(|message| &message.content)
-        .find_map(|content| match content {
-            MessageContent::ToolResponse(response) => Some(response.clone()),
-            _ => None,
-        })
-        .expect("the call was answered");
-    assert!(response
-        .metadata
-        .as_ref()
-        .is_none_or(|metadata| !metadata.contains_key(UNCLAIMED_TOOL_ERROR)));
     Ok(())
 }
 

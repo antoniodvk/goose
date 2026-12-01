@@ -6,15 +6,15 @@ use crate::conversation::message::Message;
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use goose_providers::errors::ProviderError;
-use goose_providers::formats::openai::{
+use oi_kit_providers::errors::ProviderError;
+use oi_kit_providers::formats::openai::{
     create_request, nearest_reasoning_effort, reasoning_effort_for_thinking_in_catalog,
 };
-use goose_providers::http_status::read_json_response;
-use goose_providers::images::ImageFormat;
-use goose_providers::model::ModelConfig;
-use goose_providers::request_log::{start_log, LoggerHandleExt};
-use goose_providers::usage::{parse_nanogpt_usage, AccountUsage};
+use oi_kit_providers::http_status::read_json_response;
+use oi_kit_providers::images::ImageFormat;
+use oi_kit_providers::model::ModelConfig;
+use oi_kit_providers::request_log::{start_log, LoggerHandleExt};
+use oi_kit_providers::usage::{parse_nanogpt_usage, AccountUsage};
 use rmcp::model::Tool;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -46,7 +46,7 @@ pub struct NanoGptProvider {
 impl NanoGptProvider {
     /// Subscription quotas (`GET subscription/v1/usage`, inference key) and the
     /// cash balance (`POST check-balance`, `x-api-key`), see
-    /// `goose_providers::usage::parse_nanogpt_usage` for the sources.
+    /// `oi_kit_providers::usage::parse_nanogpt_usage` for the sources.
     async fn fetch_account_usage(
         api_key: &str,
         tls_config: Option<crate::providers::api_client::TlsConfig>,
@@ -202,7 +202,7 @@ impl NanoGptProvider {
     }
 }
 
-impl goose_providers::base::ProviderDescriptor for NanoGptProvider {
+impl oi_kit_providers::base::ProviderDescriptor for NanoGptProvider {
     fn metadata() -> ProviderMetadata {
         ProviderMetadata::new(
             NANOGPT_PROVIDER_NAME,
@@ -276,7 +276,7 @@ impl Provider for NanoGptProvider {
             .ok()
             .and_then(|levels| levels.get(model_name).cloned())
             .or_else(|| {
-                goose_providers::formats::openai::catalog_reasoning_efforts(
+                oi_kit_providers::formats::openai::catalog_reasoning_efforts(
                     NANOGPT_PROVIDER_NAME,
                     model_name,
                 )
@@ -348,7 +348,7 @@ impl Provider for NanoGptProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goose_providers::base::ProviderDescriptor as _;
+    use oi_kit_providers::base::ProviderDescriptor as _;
 
     #[tokio::test]
     async fn account_usage_combines_subscription_quotas_and_balance() {

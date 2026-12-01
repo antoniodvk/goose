@@ -2,8 +2,8 @@ use std::path::Path;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use goose_agent::skills::SkillSource;
-use goose_sdk_types::custom_requests::SourceEntry;
+use goose_acp_types::custom_requests::SourceEntry;
+use oi_kit_agent::skills::SkillSource;
 
 use super::skill_listing::{self, ListingRules};
 use crate::session::{Session, SkillsState};
@@ -60,7 +60,7 @@ impl SkillSource<Session> for GooseSkillSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goose_sdk_types::custom_requests::SourceType;
+    use goose_acp_types::custom_requests::SourceType;
     use std::collections::HashMap;
 
     fn skill_at(skill_dir: &Path, file: &Path) -> SourceEntry {
@@ -146,8 +146,8 @@ mod tests {
 
     async fn offered(session: &Session) -> (usize, usize, usize) {
         use crate::conversation::Conversation;
-        use goose_agent::operation::{ConversationEffect, Operation};
-        use goose_agent::skills::SkillOperation;
+        use oi_kit_agent::operation::{ConversationEffect, Operation};
+        use oi_kit_agent::skills::SkillOperation;
         use std::sync::Arc;
 
         let op = SkillOperation::new(Arc::new(GooseSkillSource));
@@ -210,8 +210,8 @@ mod tests {
     #[test]
     fn skill_overrides_off_and_name_only_apply_to_prompt_list_and_loading() {
         use crate::conversation::Conversation;
-        use goose_agent::operation::{ConversationEffect, Operation};
-        use goose_agent::skills::SkillOperation;
+        use oi_kit_agent::operation::{ConversationEffect, Operation};
+        use oi_kit_agent::skills::SkillOperation;
         use std::sync::Arc;
 
         let (_dir, session) =

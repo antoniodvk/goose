@@ -10,8 +10,8 @@ use agent_client_protocol::schema::v1::{
     SessionModeId, SessionModeState, SessionNotification, SessionUpdate, UnstructuredCommandInput,
 };
 use agent_client_protocol::{Client, ConnectionTo};
-use goose_providers::model::ModelConfig;
-use goose_providers::thinking::{ThinkingEffort, ThinkingEffortCapability, ThinkingEffortSupport};
+use oi_kit_providers::model::ModelConfig;
+use oi_kit_providers::thinking::{ThinkingEffort, ThinkingEffortCapability, ThinkingEffortSupport};
 use serde::Serialize;
 use strum::{EnumMessage, VariantNames};
 
@@ -254,7 +254,7 @@ pub(super) async fn agent_thinking_effort_support(
 /// offered. An empty declaration is a model that reasons without an effort
 /// knob (N774), which offers nothing to choose.
 pub(super) fn thinking_effort_support_for_model(
-    provider: &dyn goose_providers::base::Provider,
+    provider: &dyn oi_kit_providers::base::Provider,
     model_name: &str,
 ) -> ThinkingEffortSupport {
     match provider.thinking_effort_support() {
@@ -263,7 +263,7 @@ pub(super) fn thinking_effort_support_for_model(
                 Some(declared) if declared.is_empty() => ThinkingEffortSupport::Unsupported,
                 Some(declared) => {
                     let efforts =
-                        goose_providers::formats::openai::thinking_efforts_for_reasoning_efforts(
+                        oi_kit_providers::formats::openai::thinking_efforts_for_reasoning_efforts(
                             &declared,
                         );
                     if efforts.is_empty() {
@@ -585,7 +585,7 @@ mod tests {
     use super::super::provider::THINKING_EFFORT_PARAM;
     use super::*;
     use agent_client_protocol::schema::v1::SessionConfigKind;
-    use goose_providers::thinking::ThinkingEffortOption;
+    use oi_kit_providers::thinking::ThinkingEffortOption;
     use test_case::test_case;
 
     fn model_selection(current: &str, models: &[&str]) -> ModelSelection {
@@ -819,11 +819,12 @@ mod tests {
 
     #[test]
     fn declared_efforts_are_the_only_menu_choices() {
-        let declared = goose_providers::formats::openai::thinking_efforts_for_reasoning_efforts(&[
-            "low".to_string(),
-            "high".to_string(),
-            "max".to_string(),
-        ]);
+        let declared =
+            oi_kit_providers::formats::openai::thinking_efforts_for_reasoning_efforts(&[
+                "low".to_string(),
+                "high".to_string(),
+                "max".to_string(),
+            ]);
         let model_config =
             ModelConfig::new("m1").with_merged_request_params(std::collections::HashMap::from([(
                 "thinking_effort".to_string(),
@@ -842,7 +843,7 @@ mod tests {
     /// N774: each declared level is one menu value, ascending, named as sent.
     #[test]
     fn declared_levels_are_menu_values_in_order() {
-        let declared = goose_providers::formats::openai::thinking_efforts_for_reasoning_efforts(
+        let declared = oi_kit_providers::formats::openai::thinking_efforts_for_reasoning_efforts(
             &["max", "none", "xhigh", "minimal", "low"].map(String::from),
         );
         let model_config = ModelConfig::new("m1").with_thinking_effort(ThinkingEffort::Max);
@@ -858,7 +859,7 @@ mod tests {
     /// N784: the levels asked for before a session are the session menu's.
     #[test]
     fn menu_values_without_session_match_session_menu() {
-        let declared = goose_providers::formats::openai::thinking_efforts_for_reasoning_efforts(
+        let declared = oi_kit_providers::formats::openai::thinking_efforts_for_reasoning_efforts(
             &["low", "medium", "high", "xhigh"].map(String::from),
         );
         let model_config = ModelConfig::new("grok-4.7");

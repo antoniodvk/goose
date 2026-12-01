@@ -9,7 +9,7 @@ use serde_json::Value;
 use tracing_futures::Instrument;
 
 use crate::agents::state_machine::ops_toolcalling::{
-    pending_advertised_tool_requests, tool_span, ToolDisposition,
+    pending_tool_requests, tool_span, ToolDisposition,
 };
 use crate::agents::state_machine::{
     applied, messages_since_kickoff, not_applicable, Emitter, GooseEffect, Operation,
@@ -134,7 +134,7 @@ impl Operation<Session, GooseEffect> for ToolSearchOperation {
         emit: &Emitter,
     ) -> Result<OperationResult<GooseEffect>> {
         let messages = messages_since_kickoff(conversation)?;
-        let pending: Vec<_> = pending_advertised_tool_requests(messages)
+        let pending: Vec<_> = pending_tool_requests(messages)
             .into_iter()
             .filter(|(request, _)| {
                 request

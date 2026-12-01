@@ -192,7 +192,7 @@ mod tests {
 
         async fn stream(
             &self,
-            _model_config: &goose_providers::model::ModelConfig,
+            _model_config: &oi_kit_providers::model::ModelConfig,
             _system: &str,
             _messages: &[Message],
             _tools: &[rmcp::model::Tool],
@@ -212,7 +212,7 @@ mod tests {
 
         async fn stream(
             &self,
-            _model_config: &goose_providers::model::ModelConfig,
+            _model_config: &oi_kit_providers::model::ModelConfig,
             _system: &str,
             _messages: &[Message],
             _tools: &[rmcp::model::Tool],
@@ -267,7 +267,7 @@ mod tests {
             .services
             .update_provider(
                 provider,
-                goose_providers::model::ModelConfig::new("gpt-5"),
+                oi_kit_providers::model::ModelConfig::new("gpt-5"),
                 &session.id,
             )
             .await

@@ -1,34 +1,31 @@
 //! Exposes extension capabilities and executes requests that belong to them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use async_trait::async_trait;
-use futures::{FutureExt, StreamExt};
-use goose_agent::tool_call_state::request_executable;
+use futures::FutureExt;
+use oi_kit_agent::tool_call_state::pending_tool_requests as pending_local_requests;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, ErrorData, Role, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResult, ContentBlock, Role, Tool, ToolAnnotations,
 };
 
-use crate::agents::extension::ExtensionInfo;
-use crate::agents::extension_manager::CallRequest;
+use crate::agents::extension::{ExtensionConfig, ExtensionInfo};
+use crate::agents::extension_manager::McpLease;
+use crate::agents::extension_runtime::{ExtensionSource, ToolCallBatch};
 use crate::agents::reply_parts::is_tool_visible_to_model;
-use crate::agents::state_machine::ops_llm::{ADVERTISED_TOOLS_NOTE, LLM_OPERATION_NAME};
 use crate::agents::state_machine::{
-    applied, messages_since_kickoff, not_applicable, yielded_with, Command, ConversationEffect,
-    Emitter, GooseEffect, Operation, OperationResult,
+    applied, messages_since_kickoff, not_applicable, Emitter, GooseEffect, Operation,
+    OperationResult,
 };
-use crate::agents::tool_execution::{tool_stream, ToolCallResult, ToolStreamItem};
+use crate::agents::tool_execution::ToolCallResult;
 use crate::agents::tool_search;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::AgentEvent;
 use crate::agents::StateMachineServices;
-use crate::conversation::message::{
-    ActionRequiredData, Message, MessageContent, ProviderMetadata, ToolRequest,
-};
+use crate::conversation::message::{ActionRequiredData, Message, MessageContent, ToolRequest};
 use crate::conversation::Conversation;
-use crate::hints::load_hints::SubdirectoryHintTracker;
 use crate::session::Session;
 
 pub(super) const EXPIRED_APPROVAL_RESPONSE: &str =
@@ -125,48 +122,10 @@ pub(super) fn tool_span(tool_name: &str, tool_call_id: &str, session_id: &str) -
     )
 }
 
-#[derive(Default)]
-struct ToolBatch {
-    actions: Vec<Message>,
-    response: Option<Message>,
-}
-
-impl ToolBatch {
-    fn record(
-        &mut self,
-        request_id: &str,
-        result: std::result::Result<CallToolResult, ErrorData>,
-        metadata: Option<&ProviderMetadata>,
-    ) {
-        let response = self
-            .response
-            .get_or_insert_with(|| Message::user().with_generated_id_if_missing());
-        if !response.get_tool_response_ids().contains(&request_id) {
-            response.add_tool_response_with_metadata(request_id, result, metadata);
-        }
-    }
-
-    fn take(&mut self) -> (Vec<Message>, Option<Message>) {
-        (std::mem::take(&mut self.actions), self.response.take())
-    }
-}
-
-fn with_recording(
-    batch: &Arc<StdMutex<ToolBatch>>,
-    result: ToolCallResult,
-    span: tracing::Span,
-    request: &ToolRequest,
-) -> ToolCallResult {
-    let batch = Arc::clone(batch);
-    let tool_call_id = request.id.clone();
-    let metadata = request.metadata.clone();
+fn with_telemetry(result: ToolCallResult, span: tracing::Span) -> ToolCallResult {
     let future = async move {
         let result =
             crate::agents::large_response_handler::process_tool_response(result.result.await);
-        batch
-            .lock()
-            .unwrap()
-            .record(&tool_call_id, result.clone(), metadata.as_ref());
         crate::agents::gen_ai_telemetry::record_tool_result(&tracing::Span::current(), &result);
         match &result {
             Ok(result) if result.is_error == Some(true) => {
@@ -200,82 +159,265 @@ pub(super) fn advertised_working_dir(
         .map_or_else(|| session.working_dir.clone(), Path::to_path_buf)
 }
 
-fn advertised_session(tools: &ToolSnapshot, session: &Session) -> Session {
-    let mut session = session.clone();
-    if let Some(working_dir) = tools.working_dir() {
-        session.working_dir = working_dir.to_path_buf();
-    }
-    session
-}
-
-pub struct ToolExecutionOperation {
+/// Goose's view of the session's MCP extensions: the lease shared through the
+/// [`ToolSnapshot`], minus tools a platform extension already provides and
+/// deferred tools the model has not enabled yet.
+pub struct GooseExtensions {
     services: Arc<StateMachineServices>,
     tools: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
-    execution: ToolExecution,
-    /// Defer extension tools behind `tool_search` (C161).
-    tool_search: bool,
-    defer_tools: bool,
-    always_load_tools: HashSet<String>,
+    deferral: Arc<ToolDeferral>,
 }
 
-impl ToolExecutionOperation {
+impl GooseExtensions {
     pub fn new(
         services: Arc<StateMachineServices>,
         tools: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
-        tool_search: bool,
-        defer_tools: bool,
-        always_load_tools: Vec<String>,
+        deferral: Arc<ToolDeferral>,
     ) -> Self {
         Self {
             services,
             tools,
-            execution: ToolExecution::new(),
-            tool_search,
-            defer_tools,
-            always_load_tools: always_load_tools.into_iter().collect(),
+            deferral,
         }
     }
 
-    async fn execution_tools(&self, tools: &ToolSnapshot) -> Vec<Tool> {
-        let platform_names: HashSet<_> = tools
+    async fn snapshot(&self, session: &Session) -> Result<Arc<ToolSnapshot>> {
+        ToolSnapshot::for_session(&self.tools, &self.services, &session.id).await
+    }
+}
+
+#[async_trait]
+impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
+    async fn advertise(&self, session: &Session) -> Result<McpLease> {
+        Ok(self.snapshot(session).await?.mcp.clone())
+    }
+
+    async fn advertised(
+        &self,
+        session: &Session,
+        conversation: &Conversation,
+    ) -> Result<Option<McpLease>> {
+        let tools = self
+            .tools
+            .lock()
+            .expect("tool snapshot unavailable")
+            .clone();
+        if let Some(tools) = tools {
+            return Ok(Some(tools.mcp.clone()));
+        }
+        let messages = messages_since_kickoff(conversation)?;
+        let pending = pending_tool_requests(messages);
+        if !requests_can_resolve_tools(messages, executed(&pending)) {
+            return Ok(None);
+        }
+        self.advertise(session).await.map(Some)
+    }
+
+    async fn tools(&self, session: &Session, lease: &McpLease) -> Result<Vec<Tool>> {
+        let snapshot = self.snapshot(session).await?;
+        let platform_names: HashSet<_> = snapshot
             .platform_tools()
             .await
             .into_iter()
             .map(|tool| tool.name.to_string())
             .collect();
-        tools
-            .mcp
+        let mut tools: Vec<_> = lease
             .tools()
             .await
             .into_iter()
             .filter(|tool| !platform_names.contains(tool.name.as_ref()))
-            .collect()
+            .collect();
+        if self.deferral.searches(&snapshot) {
+            let history = session
+                .conversation
+                .as_ref()
+                .map(answered_history)
+                .unwrap_or_default();
+            let entries = tools.into_iter().map(|tool| (tool, false)).collect();
+            return Ok(tool_search::ToolPartition::new(entries)
+                .callable(&tool_search::loaded_names(history)));
+        }
+        if self.deferral.applies(&snapshot) {
+            let enabled = session
+                .conversation
+                .as_ref()
+                .map(enabled_tools)
+                .unwrap_or_default();
+            tools
+                .retain(|tool| !self.deferral.defers(tool) || enabled.contains(tool.name.as_ref()));
+        }
+        Ok(tools)
     }
 
-    fn defers_tools(&self, tools: &ToolSnapshot) -> bool {
+    fn decorate(
+        &self,
+        session: &Session,
+        request: &ToolRequest,
+        result: ToolCallResult,
+    ) -> ToolCallResult {
+        traced(session, request, result)
+    }
+
+    async fn prompt_parts(
+        &self,
+        session: &Session,
+        lease: &McpLease,
+    ) -> Result<Vec<(String, String)>> {
+        let snapshot = self.snapshot(session).await?;
+        #[cfg(feature = "code-mode")]
+        if snapshot.is_enabled(crate::agents::platform_extensions::code_execution::EXTENSION_NAME) {
+            return Ok(Vec::new());
+        }
+        let mut extensions = lease.instructions().await;
+        if extensions.is_empty() {
+            return Ok(Vec::new());
+        }
+        // HashMap order shuffles across restarts and would bust the prompt cache.
+        extensions.sort_by(|a, b| a.name.cmp(&b.name));
+        let defers = self.deferral.applies(&snapshot);
+        let mut parts = extension_prompt_parts(&extensions, defers);
+        if self.deferral.searches(&snapshot) {
+            for (key, text) in &mut parts {
+                if key == "extensions" {
+                    *text = text.replace(
+                        "in your tool specification.",
+                        "in your tool specification or listed under Deferred tools.",
+                    );
+                }
+            }
+        }
+        if defers {
+            let mut names: Vec<_> = self
+                .deferral
+                .deferred(lease)
+                .await
+                .into_iter()
+                .map(|tool| tool.name.to_string())
+                .collect();
+            names.sort();
+            parts.push(("mcp_tools".to_string(), format!(
+                "MCP tools available to enable: {}. Call enable_tools with exact tool_names before using them. \
+                 Their schemas become available on your next response. Enabling does not execute a tool.",
+                names.join(", ")
+            )));
+        }
+        Ok(parts)
+    }
+}
+
+/// The conversation up to the first message of this turn that holds an unanswered tool
+/// request (C161). A deferred tool counts as loaded once `tool_search` loaded it or an
+/// earlier call named it; the pending call itself must not load it, so a direct call to
+/// a tool the model never loaded is refused once instead of run.
+fn answered_history(conversation: &Conversation) -> &[Message] {
+    let messages = conversation.messages().as_slice();
+    let Ok(turn) = messages_since_kickoff(conversation) else {
+        return messages;
+    };
+    let turn_start = messages.len() - turn.len();
+    let pending: HashSet<&str> = pending_local_requests(turn)
+        .map(|request| request.id.as_str())
+        .collect();
+    let end = turn
+        .iter()
+        .position(|message| {
+            message.content.iter().any(|content| {
+                content
+                    .as_tool_request()
+                    .is_some_and(|request| pending.contains(request.id.as_str()))
+            })
+        })
+        .map_or(messages.len(), |index| turn_start + index);
+    &messages[..end]
+}
+
+fn executed(pending: &[(ToolRequest, ToolDisposition)]) -> impl Iterator<Item = &ToolRequest> {
+    pending
+        .iter()
+        .filter(|(_, disposition)| *disposition == ToolDisposition::Execute)
+        .map(|(request, _)| request)
+}
+
+pub(super) fn traced(
+    session: &Session,
+    request: &ToolRequest,
+    result: ToolCallResult,
+) -> ToolCallResult {
+    let tool_call = request
+        .tool_call
+        .as_ref()
+        .expect("selected calls are parsed");
+    let span = tool_span(&tool_call.name, &request.id, &session.id);
+    crate::agents::gen_ai_telemetry::record_tool_arguments(&span, tool_call);
+    with_telemetry(result, span)
+}
+
+/// Whether MCP tools are listed in the prompt instead of advertised, until
+/// the model enables them with `enable_tools`, or deferred behind `tool_search`
+/// until the model loads them (C161). Tool search takes precedence.
+pub struct ToolDeferral {
+    tool_search: bool,
+    enabled: bool,
+    always_load_tools: HashSet<String>,
+}
+
+impl ToolDeferral {
+    pub fn new(tool_search: bool, enabled: bool, always_load_tools: Vec<String>) -> Self {
+        Self {
+            tool_search,
+            enabled,
+            always_load_tools: always_load_tools.into_iter().collect(),
+        }
+    }
+
+    /// Extension tools are deferred behind `tool_search` (C161).
+    fn searches(&self, tools: &ToolSnapshot) -> bool {
+        tool_search::active_for(self.tool_search, tools)
+    }
+
+    fn applies(&self, tools: &ToolSnapshot) -> bool {
         #[cfg(feature = "code-mode")]
         if tools.is_enabled(crate::agents::platform_extensions::code_execution::EXTENSION_NAME) {
             return false;
         }
-        let _ = tools;
-        self.defer_tools
+        self.enabled && !self.searches(tools)
     }
 
-    async fn mcp_tools(&self, tools: &ToolSnapshot) -> Vec<Tool> {
-        tools
-            .mcp
+    fn defers(&self, tool: &Tool) -> bool {
+        is_tool_visible_to_model(tool) && !self.always_load_tools.contains(tool.name.as_ref())
+    }
+
+    async fn deferred(&self, lease: &McpLease) -> Vec<Tool> {
+        lease
             .tools()
             .await
             .into_iter()
-            .filter(is_tool_visible_to_model)
+            .filter(|tool| self.defers(tool))
             .collect()
     }
+}
 
-    async fn enable_tools(
-        &self,
-        tools: &ToolSnapshot,
-        call: &CallToolRequestParams,
-    ) -> CallToolResult {
+/// Advertises and answers `enable_tools` while [`ToolDeferral`] applies.
+pub struct ToolDeferralOperation {
+    services: Arc<StateMachineServices>,
+    tools: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
+    deferral: Arc<ToolDeferral>,
+}
+
+impl ToolDeferralOperation {
+    pub fn new(
+        services: Arc<StateMachineServices>,
+        tools: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
+        deferral: Arc<ToolDeferral>,
+    ) -> Self {
+        Self {
+            services,
+            tools,
+            deferral,
+        }
+    }
+
+    async fn enable_tools(&self, lease: &McpLease, call: &CallToolRequestParams) -> CallToolResult {
         let params = serde_json::from_value::<EnableToolsParams>(serde_json::Value::Object(
             call.arguments.clone().unwrap_or_default(),
         ));
@@ -285,7 +427,12 @@ impl ToolExecutionOperation {
                 return CallToolResult::error(vec![ContentBlock::text(error.to_string())])
             }
         };
-        let tools = self.mcp_tools(tools).await;
+        let tools: Vec<_> = lease
+            .tools()
+            .await
+            .into_iter()
+            .filter(is_tool_visible_to_model)
+            .collect();
         if let Some(name) = params
             .tool_names
             .iter()
@@ -297,262 +444,138 @@ impl ToolExecutionOperation {
         }
         CallToolResult::structured(serde_json::json!({"enabled": params.tool_names}))
     }
+}
 
-    fn command_response(
-        conversation: &Conversation,
-        message: String,
-        emit: &Emitter,
-    ) -> Result<OperationResult<GooseEffect>> {
-        let command = messages_since_kickoff(conversation)?
-            .first()
-            .cloned()
-            .ok_or_else(|| anyhow!("prompt command conversation has no kickoff message"))?;
-        let message_id = command
-            .id
-            .clone()
-            .ok_or_else(|| anyhow!("Persisted slash command message has no id"))?;
-        let command = command.with_visibility(true, false);
-        let response = Message::assistant()
-            .with_text(message)
-            .with_visibility(true, false);
-        emit.message(command);
-        let response = emit.message(response);
-        yielded_with([
-            ConversationEffect::SetMessageVisibility {
-                message_id,
-                user_visible: true,
-                agent_visible: false,
-            }
-            .into(),
-            response.into(),
-        ])
+#[async_trait]
+impl Operation<Session, GooseEffect> for ToolDeferralOperation {
+    fn name(&self) -> &'static str {
+        "tool_deferral"
     }
 
-    async fn list_prompts(
-        &self,
-        arguments: &str,
-        session: &Session,
-        conversation: &Conversation,
-        emit: &Emitter,
-    ) -> Result<OperationResult<GooseEffect>> {
-        let prompts = ToolSnapshot::for_session(&self.tools, &self.services, &session.id)
-            .await?
-            .mcp
-            .list_prompts(emit.cancel_token().clone())
-            .await;
-        let extension_filter = arguments.split_whitespace().next();
-        if let Some(filter) = extension_filter {
-            if !prompts.contains_key(filter) {
-                return Self::command_response(
-                    conversation,
-                    format!("Extension '{filter}' not found"),
-                    emit,
-                );
-            }
-        }
-
-        let filtered: HashMap<_, _> = prompts
-            .into_iter()
-            .filter(|(extension, _)| extension_filter.is_none_or(|filter| extension == filter))
-            .collect();
-        let mut output = String::new();
-        if filtered.is_empty() {
-            output.push_str("No prompts available.\n");
+    async fn inference_tools(&self, session: &Session) -> Result<Vec<Tool>> {
+        let snapshot = ToolSnapshot::for_session(&self.tools, &self.services, &session.id).await?;
+        Ok(if self.deferral.applies(&snapshot) {
+            vec![enable_tools_tool()?]
         } else {
-            output.push_str("Available prompts:\n\n");
-            for (extension, prompts) in filtered {
-                output.push_str(&format!("**{extension}**:\n"));
-                for prompt in prompts {
-                    output.push_str(&format!("  - {}\n", prompt.name));
-                }
-                output.push('\n');
-            }
-        }
-        Self::command_response(conversation, output, emit)
+            Vec::new()
+        })
     }
 
-    async fn run_prompt(
+    async fn run(
         &self,
-        arguments: &str,
-        session: &Session,
+        _session: &Session,
         conversation: &Conversation,
         emit: &Emitter,
     ) -> Result<OperationResult<GooseEffect>> {
-        let params: Vec<_> = arguments.split_whitespace().collect();
-        let Some(prompt_name) = params.first() else {
-            return Self::command_response(
-                conversation,
-                "Prompt name argument is required".to_string(),
-                emit,
-            );
-        };
-        let prompts = ToolSnapshot::for_session(&self.tools, &self.services, &session.id)
-            .await?
-            .mcp
-            .list_prompts(emit.cancel_token().clone())
-            .await;
-        let found = prompts.iter().find_map(|(extension, prompts)| {
-            prompts
-                .iter()
-                .find(|prompt| prompt.name == *prompt_name)
-                .map(|prompt| (extension.clone(), prompt.clone()))
-        });
-        let Some((extension, prompt)) = found else {
-            return Self::command_response(
-                conversation,
-                format!("Prompt '{prompt_name}' not found"),
-                emit,
-            );
-        };
-
-        if params.get(1) == Some(&"--info") {
-            let mut output = format!("**Prompt: {}**\n\n", prompt.name);
-            if let Some(description) = &prompt.description {
-                output.push_str(&format!("Description: {description}\n\n"));
-            }
-            output.push_str(&format!("Extension: {extension}\n\n"));
-            if let Some(arguments) = &prompt.arguments {
-                output.push_str("Arguments:\n");
-                for argument in arguments {
-                    output.push_str(&format!("  - {}", argument.name));
-                    if let Some(description) = &argument.description {
-                        output.push_str(&format!(": {description}"));
-                    }
-                    output.push('\n');
-                }
-            }
-            return Self::command_response(conversation, output, emit);
-        }
-
-        let arguments: HashMap<_, _> = params
-            .iter()
-            .skip(1)
-            .filter_map(|param| param.split_once('='))
-            .map(|(key, value)| (key.to_string(), value.trim_matches('"').to_string()))
+        let messages = messages_since_kickoff(conversation)?;
+        let requests: Vec<_> = pending_tool_requests(messages)
+            .into_iter()
+            .filter(|(request, disposition)| {
+                *disposition == ToolDisposition::Execute
+                    && request
+                        .tool_call
+                        .as_ref()
+                        .is_ok_and(|call| call.name == ENABLE_TOOLS)
+            })
             .collect();
-        let result = match ToolSnapshot::for_session(&self.tools, &self.services, &session.id)
-            .await?
-            .mcp
-            .get_prompt(
-                &extension,
-                prompt_name,
-                serde_json::to_value(arguments)?,
-                emit.cancel_token().clone(),
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                return Self::command_response(conversation, error.to_string(), emit);
-            }
+        if requests.is_empty() {
+            return not_applicable();
+        }
+        let tools = self
+            .tools
+            .lock()
+            .expect("tool snapshot unavailable")
+            .clone();
+        let Some(tools) = tools.filter(|tools| self.deferral.applies(tools)) else {
+            return not_applicable();
         };
-
-        let command_message = messages_since_kickoff(conversation)?
-            .first()
-            .ok_or_else(|| anyhow!("prompt command conversation has no kickoff message"))?;
-        let message_id = command_message
-            .id
-            .clone()
-            .ok_or_else(|| anyhow!("Persisted slash command message has no id"))?;
-        let mut effects = vec![ConversationEffect::SetMessageVisibility {
-            message_id,
-            user_visible: true,
-            agent_visible: false,
-        }
-        .into()];
-        for (index, prompt_message) in result.messages.into_iter().enumerate() {
-            let message = Message::from(prompt_message);
-            let expected_role = if index % 2 == 0 {
-                Role::User
-            } else {
-                Role::Assistant
-            };
-            if message.role != expected_role {
-                return Self::command_response(
-                    conversation,
-                    format!(
-                        "Expected {expected_role:?} message at position {index}, but found {:?}",
-                        message.role
-                    ),
-                    emit,
-                );
-            }
-            effects.push(message.with_visibility(false, true).into());
-        }
-        if effects.len() == 1 {
-            return Self::command_response(
-                conversation,
-                format!("Prompt '{prompt_name}' returned no messages"),
-                emit,
+        let mut response = Message::user();
+        for (request, _) in requests {
+            let call = request
+                .tool_call
+                .as_ref()
+                .expect("selected calls are parsed");
+            let result = self.enable_tools(&tools.mcp, call).await;
+            response.add_tool_response_with_metadata(
+                request.id,
+                Ok(result),
+                request.metadata.as_ref(),
             );
         }
-        applied(effects)
+        let response = emit.message(response);
+        applied([response.into()])
+    }
+}
+
+/// Answers calls whose advertised tools are gone, rather than running them
+/// against tools the user never approved them for.
+pub struct ExpiredToolsOperation {
+    tools: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
+}
+
+impl ExpiredToolsOperation {
+    pub fn new(tools: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>) -> Self {
+        Self { tools }
+    }
+}
+
+#[async_trait]
+impl Operation<Session, GooseEffect> for ExpiredToolsOperation {
+    fn name(&self) -> &'static str {
+        "expired_tools"
+    }
+
+    async fn run(
+        &self,
+        _session: &Session,
+        conversation: &Conversation,
+        emit: &Emitter,
+    ) -> Result<OperationResult<GooseEffect>> {
+        let messages = messages_since_kickoff(conversation)?;
+        let pending = pending_tool_requests(messages);
+        if pending.is_empty()
+            || self
+                .tools
+                .lock()
+                .expect("tool snapshot unavailable")
+                .is_some()
+            || requests_can_resolve_tools(messages, executed(&pending))
+        {
+            return not_applicable();
+        }
+        let mut response = Message::user();
+        for (request, disposition) in pending {
+            let result = match disposition {
+                ToolDisposition::Execute => {
+                    CallToolResult::error(vec![ContentBlock::text(EXPIRED_APPROVAL_RESPONSE)])
+                }
+                ToolDisposition::ParseError(parse_error) => {
+                    CallToolResult::error(vec![ContentBlock::text(format!(
+                        "The tool call could not be parsed: {parse_error}. Correct the arguments and try again."
+                    ))])
+                }
+            };
+            response.add_tool_response_with_metadata(
+                request.id,
+                Ok(result),
+                request.metadata.as_ref(),
+            );
+        }
+        let response = emit.message(response);
+        applied([response.into()])
     }
 }
 
 pub(super) fn pending_tool_requests(messages: &[Message]) -> Vec<(ToolRequest, ToolDisposition)> {
-    let answered: HashSet<&str> = messages
-        .iter()
-        .flat_map(Message::get_tool_response_ids)
-        .collect();
-
-    messages
-        .iter()
-        .filter(|message| message.role == Role::Assistant)
-        .flat_map(|message| {
-            message.content.iter().filter_map(|c| match c {
-                MessageContent::ToolRequest(req) if req.was_executed_externally() => None,
-                MessageContent::ToolRequest(req) if !answered.contains(req.id.as_str()) => {
-                    if let Err(parse_error) = &req.tool_call {
-                        return Some((
-                            req.clone(),
-                            ToolDisposition::ParseError(parse_error.to_string()),
-                        ));
-                    }
-                    (request_executable(req) == Some(true))
-                        .then(|| (req.clone(), ToolDisposition::Execute))
-                }
-                _ => None,
-            })
+    pending_local_requests(messages)
+        .map(|request| {
+            let disposition = match &request.tool_call {
+                Ok(_) => ToolDisposition::Execute,
+                Err(error) => ToolDisposition::ParseError(error.to_string()),
+            };
+            (request.clone(), disposition)
         })
         .collect()
-}
-
-pub(super) fn pending_advertised_tool_requests(
-    messages: &[Message],
-) -> Vec<(ToolRequest, ToolDisposition)> {
-    pending_tool_requests(messages)
-        .into_iter()
-        .filter(|(request, _)| request_was_advertised(messages, request))
-        .collect()
-}
-
-pub(super) fn request_was_advertised(messages: &[Message], request: &ToolRequest) -> bool {
-    let Some(tool_call) = request.tool_call.as_ref().ok() else {
-        return true;
-    };
-    let Some(message) = messages.iter().find(|message| {
-        message.role == Role::Assistant
-            && message.content.iter().any(|content| {
-                content
-                    .as_tool_request()
-                    .is_some_and(|item| item.id == request.id)
-            })
-    }) else {
-        return false;
-    };
-    if message.metadata.inference.is_none() {
-        return true;
-    }
-    message
-        .metadata
-        .operation_note(LLM_OPERATION_NAME, ADVERTISED_TOOLS_NOTE)
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|tools| {
-            tools
-                .iter()
-                .any(|tool| tool.as_str() == Some(tool_call.name.as_ref()))
-        })
 }
 
 pub(super) fn requests_can_resolve_tools<'a>(
@@ -632,271 +655,19 @@ pub(super) fn extension_prompt_parts(
     parts
 }
 
-#[async_trait]
-impl Operation<Session, GooseEffect> for ToolExecutionOperation {
-    fn name(&self) -> &'static str {
-        "tool_execution"
-    }
-
-    async fn finalize_cancellation(
-        &self,
-        _session: &Session,
-        _conversation: &Conversation,
-        emit: &Emitter,
-    ) -> Vec<GooseEffect> {
-        self.execution.finalize_cancellation(emit)
-    }
-
-    async fn commands(&self, _session: &Session) -> Result<Vec<Command<'_, Session, GooseEffect>>> {
-        Ok(vec![
-            Command::new(
-                "prompts",
-                "List available prompts, optionally filtered by extension",
-                move |call| {
-                    Box::pin(self.list_prompts(
-                        call.arguments,
-                        call.session,
-                        call.conversation,
-                        call.emit,
-                    ))
-                },
-            ),
-            Command::new(
-                "prompt",
-                "Execute a prompt or show its info with --info",
-                move |call| {
-                    Box::pin(self.run_prompt(
-                        call.arguments,
-                        call.session,
-                        call.conversation,
-                        call.emit,
-                    ))
-                },
-            ),
-        ])
-    }
-
-    async fn inference_tools(&self, session: &Session) -> Result<Vec<Tool>> {
-        let snapshot = ToolSnapshot::for_session(&self.tools, &self.services, &session.id).await?;
-        if tool_search::active_for(self.tool_search, &snapshot) {
-            let entries: Vec<_> = snapshot
-                .mcp
-                .tools()
-                .await
-                .into_iter()
-                .map(|tool| (tool, false))
-                .collect();
-            let partition = tool_search::ToolPartition::new(entries);
-            let messages = session
-                .conversation
-                .as_ref()
-                .map(|conversation| conversation.messages().as_slice())
-                .unwrap_or_default();
-            return Ok(partition.callable(&tool_search::loaded_names(messages)));
-        }
-        let mut tools = self.execution_tools(&snapshot).await;
-        if self.defers_tools(&snapshot) {
-            let deferred: HashSet<_> = self
-                .mcp_tools(&snapshot)
-                .await
-                .into_iter()
-                .filter(|tool| !self.always_load_tools.contains(tool.name.as_ref()))
-                .map(|tool| tool.name.to_string())
-                .collect();
-            let enabled = session
-                .conversation
-                .as_ref()
-                .map(enabled_tools)
-                .unwrap_or_default();
-            tools.retain(|tool| {
-                !deferred.contains(tool.name.as_ref()) || enabled.contains(tool.name.as_ref())
-            });
-            tools.push(enable_tools_tool()?);
-        }
-        Ok(tools)
-    }
-
-    async fn prompt_parts(
-        &self,
-        session: &Session,
-        conversation: &Conversation,
-    ) -> Result<Vec<(String, String)>> {
-        let mut hints = SubdirectoryHintTracker::new();
-        for message in conversation
-            .messages()
-            .iter()
-            .filter(|message| message.is_agent_visible())
-        {
-            for content in &message.content {
-                if let MessageContent::ToolRequest(request) = content {
-                    if let Ok(tool_call) = &request.tool_call {
-                        hints.record_tool_arguments(&tool_call.arguments, &session.working_dir);
-                    }
-                }
-            }
-        }
-        let mut prompt_parts = hints.load_new_hints(&session.working_dir);
-
-        let tools = ToolSnapshot::for_session(&self.tools, &self.services, &session.id).await?;
-        #[cfg(feature = "code-mode")]
-        if tools.is_enabled(crate::agents::platform_extensions::code_execution::EXTENSION_NAME) {
-            return Ok(prompt_parts);
-        }
-
-        let mut extensions = tools.mcp.instructions().await;
-        if extensions.is_empty() {
-            return Ok(prompt_parts);
-        }
-        // HashMap order shuffles across restarts and would bust the prompt cache.
-        extensions.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut ext_parts = extension_prompt_parts(&extensions, self.defers_tools(&tools));
-        if tool_search::active_for(self.tool_search, &tools) {
-            for (key, text) in &mut ext_parts {
-                if key == "extensions" {
-                    *text = text.replace(
-                        "in your tool specification.",
-                        "in your tool specification or listed under Deferred tools.",
-                    );
-                }
-            }
-        }
-        prompt_parts.extend(ext_parts);
-        if self.defers_tools(&tools) && !tool_search::active_for(self.tool_search, &tools) {
-            let mut names: Vec<_> = self
-                .mcp_tools(&tools)
-                .await
-                .into_iter()
-                .filter(|tool| !self.always_load_tools.contains(tool.name.as_ref()))
-                .map(|tool| tool.name.to_string())
-                .collect();
-            names.sort();
-            prompt_parts.push(("mcp_tools".to_string(), format!(
-                "MCP tools available to enable: {}. Call enable_tools with exact tool_names before using them. \
-                 Their schemas become available on your next response. Enabling does not execute a tool.",
-                names.join(", ")
-            )));
-        }
-        Ok(prompt_parts)
-    }
-
-    async fn run(
-        &self,
-        session: &Session,
-        conversation: &Conversation,
-        emit: &Emitter,
-    ) -> Result<OperationResult<GooseEffect>> {
-        let messages = messages_since_kickoff(conversation)?;
-        let mut pending = pending_advertised_tool_requests(messages);
-        if pending.is_empty() {
-            return not_applicable();
-        }
-
-        let tools = self
-            .tools
-            .lock()
-            .expect("tool snapshot unavailable")
-            .clone();
-        let tools = match tools {
-            Some(tools) => Some(tools),
-            None if requests_can_resolve_tools(
-                messages,
-                pending
-                    .iter()
-                    .filter(|(_, disposition)| *disposition == ToolDisposition::Execute)
-                    .map(|(request, _)| request),
-            ) =>
-            {
-                Some(ToolSnapshot::for_session(&self.tools, &self.services, &session.id).await?)
-            }
-            None => None,
-        };
-        let Some(tools) = tools else {
-            let mut response = Message::user();
-            for (request, disposition) in pending {
-                let result = match disposition {
-                    ToolDisposition::Execute => {
-                        CallToolResult::error(vec![ContentBlock::text(EXPIRED_APPROVAL_RESPONSE)])
-                    }
-                    ToolDisposition::ParseError(parse_error) => {
-                        CallToolResult::error(vec![ContentBlock::text(format!(
-                            "The tool call could not be parsed: {parse_error}. Correct the arguments and try again."
-                        ))])
-                    }
-                };
-                response.add_tool_response_with_metadata(
-                    request.id,
-                    Ok(result),
-                    request.metadata.as_ref(),
-                );
-            }
-            let response = emit.message(response);
-            return applied([response.into()]);
-        };
-
-        let mut known_tools: HashSet<_> = self
-            .execution_tools(&tools)
-            .await
-            .into_iter()
-            .map(|tool| tool.name.to_string())
-            .collect();
-        if self.defers_tools(&tools) {
-            known_tools.insert(ENABLE_TOOLS.to_string());
-        }
-        pending.retain(|(request, _)| {
-            request
-                .tool_call
-                .as_ref()
-                .is_ok_and(|tool_call| known_tools.contains(tool_call.name.as_ref()))
-        });
-        if pending.is_empty() {
-            return not_applicable();
-        }
-
-        let call_session = advertised_session(&tools, session);
-        let mut calls = Vec::new();
-        for (request, _) in pending {
-            let call = request
-                .tool_call
-                .as_ref()
-                .expect("selected calls are parsed");
-            let result = if self.defers_tools(&tools) && call.name == ENABLE_TOOLS {
-                ToolCallResult::from(Ok(self.enable_tools(&tools, call).await))
-            } else {
-                let result = tools
-                    .mcp
-                    .call(
-                        call.clone(),
-                        CallRequest::new(request.id.clone())
-                            .with_container(session.container.clone()),
-                        emit.cancel_token().clone(),
-                    )
-                    .await
-                    .unwrap_or_else(|error| ToolCallResult::from(Err(error)));
-                self.services.applying_mutation(result, &session.id)
-            };
-            calls.push((request, result));
-        }
-        self.execution.run(calls, &call_session, emit).await
-    }
-}
-
 pub(super) struct ToolExecution {
-    batch: Arc<StdMutex<ToolBatch>>,
+    batch: ToolCallBatch,
 }
 
 impl ToolExecution {
     pub(super) fn new() -> Self {
         Self {
-            batch: Arc::default(),
+            batch: ToolCallBatch::new().with_result_notification(platform_notification),
         }
     }
 
-    fn take_batch(&self) -> (Vec<Message>, Option<Message>) {
-        self.batch.lock().unwrap().take()
-    }
-
     pub(super) fn finalize_cancellation(&self, emit: &Emitter) -> Vec<GooseEffect> {
-        let (actions, response) = self.take_batch();
+        let (actions, response) = self.batch.take();
         if let Some(response) = &response {
             emit.emit(AgentEvent::Message(response.user_visible_content()));
         }
@@ -913,52 +684,14 @@ impl ToolExecution {
         session: &Session,
         emit: &Emitter,
     ) -> Result<OperationResult<GooseEffect>> {
-        let mut tool_streams = Vec::new();
-        for (request, result) in calls {
-            let tool_call = request
-                .tool_call
-                .as_ref()
-                .expect("selected calls are parsed");
-            let span = tool_span(&tool_call.name, &request.id, &session.id);
-            crate::agents::gen_ai_telemetry::record_tool_arguments(&span, tool_call);
-            let result = with_recording(&self.batch, result, span, &request);
-
-            let req_id = request.id.clone();
-            let stream = tool_stream(
-                result
-                    .notification_stream
-                    .unwrap_or_else(|| Box::new(futures::stream::empty())),
-                result
-                    .action_required_stream
-                    .unwrap_or_else(|| Box::new(futures::stream::empty())),
-                result.result,
-            )
-            .map(move |item| (req_id.clone(), item));
-            tool_streams.push(stream);
-        }
-
-        let mut combined = futures::stream::select_all(tool_streams);
-        while let Some((request_id, item)) = combined.next().await {
-            match item {
-                ToolStreamItem::Result(Ok(result)) => {
-                    if let Some(notification) = platform_notification(&result) {
-                        emit.emit(AgentEvent::McpNotification((request_id, notification)));
-                    }
-                }
-                ToolStreamItem::Result(Err(_)) => {}
-                ToolStreamItem::Message(msg) => {
-                    emit.emit(AgentEvent::McpNotification((request_id, msg)));
-                }
-                ToolStreamItem::ActionRequired(msg) => {
-                    let msg = msg.with_generated_id_if_missing();
-                    self.batch.lock().unwrap().actions.push(msg.clone());
-                    emit.message(msg);
-                }
-            }
-        }
-
-        let (actions, response) = self.take_batch();
-        let response = response.ok_or_else(|| anyhow!("tool batch produced no responses"))?;
+        let calls = calls
+            .into_iter()
+            .map(|(request, result)| {
+                let result = traced(session, &request, result);
+                (request, result)
+            })
+            .collect();
+        let (actions, response) = self.batch.run(calls, emit).await?;
         emit.emit(AgentEvent::Message(response.user_visible_content()));
         applied(actions.into_iter().chain([response]).map(GooseEffect::from))
     }
@@ -967,7 +700,6 @@ impl ToolExecution {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goose_agent::tool_call_state::EXECUTABLE_KEY;
 
     #[test]
     fn extension_prompt_parts_render_one_block_per_extension() {
@@ -1008,15 +740,13 @@ mod tests {
     }
 
     #[test]
-    fn operation_generated_requests_without_inference_remain_executable() {
-        let message = Message::assistant().with_tool_request_with_metadata(
+    fn unanswered_requests_are_pending() {
+        let message = Message::assistant().with_tool_request(
             "operation-generated",
             Ok(CallToolRequestParams::new("registered__tool")),
-            None,
-            Some(serde_json::json!({ EXECUTABLE_KEY: true })),
         );
 
-        let pending = pending_advertised_tool_requests(&[message]);
+        let pending = pending_tool_requests(&[message]);
 
         assert_eq!(pending.len(), 1);
         assert!(matches!(pending[0].1, ToolDisposition::Execute));

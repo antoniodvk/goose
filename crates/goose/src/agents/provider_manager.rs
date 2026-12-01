@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
-use goose_providers::model::ModelConfig;
+use oi_kit_providers::model::ModelConfig;
 use tracing::warn;
 
 use crate::config::Config;
@@ -156,7 +156,7 @@ async fn resolve_for_agent(
 fn add_session_id(extensions: &mut [crate::agents::extension::ExtensionConfig], session_id: &str) {
     for extension in extensions {
         if let crate::agents::extension::ExtensionConfig::External(
-            goose_agent::extension::ExtensionConfig::Stdio { envs, .. },
+            oi_kit_agent::extension::ExtensionConfig::Stdio { envs, .. },
         ) = extension
         {
             let mut env = envs.get_env();

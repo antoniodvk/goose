@@ -373,7 +373,7 @@ mod tests {
 
     fn session_with_model(model_name: &str) -> Session {
         Session {
-            model_config: Some(goose_providers::model::ModelConfig::new(model_name)),
+            model_config: Some(oi_kit_providers::model::ModelConfig::new(model_name)),
             ..Session::default()
         }
     }

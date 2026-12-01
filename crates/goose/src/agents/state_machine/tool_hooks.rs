@@ -1,19 +1,18 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use goose_agent::tool_call_state::request_executable;
+use oi_kit_agent::tool_call_state::pending_tool_requests;
 use rmcp::model::{CallToolResult, ContentBlock, ErrorData};
 
-use crate::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME;
-use crate::agents::state_machine::ops_toolcalling::{
-    advertised_working_dir, request_was_advertised, tool_span,
-};
+use crate::agents::state_machine::ops_toolcalling::{advertised_working_dir, tool_span};
 use crate::agents::state_machine::post_tool_feedback;
 use crate::agents::state_machine::{messages_since_kickoff, ConversationEffect, GooseEffect};
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::conversation::message::{Message, MessageContent, ToolRequest, ToolResponse};
 use crate::hooks::{HookChainOutcome, HookContext, HookDenial, HookEvent, HookManager};
 use crate::session::Session;
+use oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME;
 
 pub(crate) async fn fire_pre_tool_hooks(
     hook_manager: &HookManager,
@@ -22,16 +21,18 @@ pub(crate) async fn fire_pre_tool_hooks(
     effects: &[GooseEffect],
 ) -> Option<Message> {
     let working_dir = advertised_working_dir(tool_snapshot, session);
+    let answered: HashSet<&str> = appended_messages(effects)
+        .flat_map(Message::get_tool_response_ids)
+        .collect();
     let checks = appended_messages(effects)
         .flat_map(|message| {
             message
                 .content
                 .iter()
                 .filter_map(MessageContent::as_tool_request)
-                .filter(move |request| {
-                    !request.was_executed_externally()
-                        && request_was_advertised(std::slice::from_ref(message), request)
-                })
+        })
+        .filter(|request| {
+            !request.was_executed_externally() && !answered.contains(request.id.as_str())
         })
         .map(|request| {
             let working_dir = &working_dir;
@@ -79,6 +80,9 @@ pub(crate) async fn fire_post_tool_hooks(
         .as_ref()
         .and_then(|conversation| messages_since_kickoff(conversation).ok())
         .unwrap_or_default();
+    let pending = pending_tool_requests(turn)
+        .map(|request| (request.id.as_str(), request))
+        .collect::<HashMap<_, _>>();
     let hooks = effects
         .iter_mut()
         .filter_map(|effect| match effect {
@@ -95,15 +99,7 @@ pub(crate) async fn fire_post_tool_hooks(
                 })
         })
         .filter_map(|response| {
-            let request = turn
-                .iter()
-                .flat_map(|message| &message.content)
-                .filter_map(MessageContent::as_tool_request)
-                .find(|request| request.id == response.id)
-                .filter(|request| {
-                    request_executable(request) == Some(true)
-                        && request_was_advertised(turn, request)
-                })?;
+            let &request = pending.get(response.id.as_str())?;
             Some(emit_post_tool_hooks(
                 hook_manager,
                 &session.id,
@@ -237,6 +233,9 @@ async fn emit_post_tool_hooks(
     let Ok(tool_call) = &request.tool_call else {
         return;
     };
+    if tool_call.name == FINAL_OUTPUT_TOOL_NAME {
+        return;
+    }
     let tool_input = tool_call
         .arguments
         .as_ref()
