@@ -698,10 +698,11 @@ mod tests {
             map_to_canonical_model("google", "gemini-3.8-flash-preview-11-2026", &r),
             Some("google/gemini-3.8-flash".to_string())
         );
-        // The longest listed base wins: the preview entry, not the bare model.
+        // Tags are stripped down to the listed base (the bundled catalog no longer
+        // lists the preview entry separately).
         assert_eq!(
             map_to_canonical_model("google", "gemini-3.1-flash-lite-preview-11-2026", &r),
-            Some("google/gemini-3.1-flash-lite-preview".to_string())
+            Some("google/gemini-3.1-flash-lite".to_string())
         );
         // A name part is never dropped.
         assert_eq!(
