@@ -2186,7 +2186,7 @@ mod tests {
         assert_eq!(
             declared_reasoning_efforts(
                 ANTHROPIC_PROVIDER_NAME,
-                "claude-sonnet-4-5",
+                "claude-haiku-4-5",
                 &AnthropicFormatOptions::default(),
             ),
             vec!["none", "low", "medium", "high", "max"]
@@ -2199,7 +2199,7 @@ mod tests {
     #[test]
     fn budget_levels_merge_under_a_max_tokens_cap() {
         let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", None::<&str>)]);
-        let mut config = cfg("claude-sonnet-4-5");
+        let mut config = cfg("claude-haiku-4-5");
         config.max_tokens = Some(12_000);
         let messages = [Message::user().with_text(".")];
         let levels = thinking_levels_sent(&config, |config| {

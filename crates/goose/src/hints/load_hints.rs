@@ -793,10 +793,11 @@ End of hints"#;
             [src, nested.clone()]
         );
         assert_eq!(
-            read_subdirectory_hints(&[nested], &project),
+            read_subdirectory_hints(std::slice::from_ref(&nested), &project),
             format!(
-                "### Subdirectory Hints ({})\nnested",
-                project.join("nested").display()
+                "### Subdirectory Hints ({})\n{}",
+                hint_display_path(&project.join("nested")),
+                labeled_hint_content(&nested, "nested")
             )
         );
     }
