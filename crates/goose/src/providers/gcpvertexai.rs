@@ -876,6 +876,7 @@ mod tests {
         }
         let provider = GcpVertexAIProvider {
             client: Client::new(),
+            timeout: Duration::from_secs(60),
             auth,
             host: vertex.uri(),
             project_id: "test-project".into(),
