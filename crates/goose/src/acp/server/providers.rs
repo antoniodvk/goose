@@ -640,7 +640,7 @@ impl AcpConnection {
             .internal_err_ctx("Failed to initialize provider")?;
         let support = thinking_effort_support_for_model(provider.as_ref(), &req.model_id);
         Ok(ProviderThinkingEffortsListResponse {
-            efforts: thinking_effort_menu_values(&model_config, &support),
+            efforts: thinking_effort_menu_values(&req.provider_id, &model_config, &support),
             provider_id: req.provider_id,
             model_id: req.model_id,
         })

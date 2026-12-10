@@ -133,7 +133,11 @@ pub(crate) fn build_state_machine(
         context_relevance,
     } = config;
     let manages_own_context = provider.manages_own_context();
-    let deferral = Arc::new(ToolDeferral::new(tool_search, defer_tools, always_load_tools));
+    let deferral = Arc::new(ToolDeferral::new(
+        tool_search,
+        defer_tools,
+        always_load_tools,
+    ));
 
     let skills: Arc<dyn Operation<Session, GooseEffect> + '_> = Arc::new(
         SkillOperation::new(Arc::new(GooseSkillSource)).with_no_skills_help(NO_SKILLS_HELP),

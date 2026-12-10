@@ -131,6 +131,15 @@ pub trait Operation<S, E: MaybeSend + 'static = ConversationEffect>: MaybeSend +
         Ok(Vec::new())
     }
 
+    async fn amend_tool_results(
+        &self,
+        _session: &S,
+        _conversation: &Conversation,
+        _results: &mut Message,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     async fn moim_parts(&self, _session: &S, _conversation: &Conversation) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
@@ -220,6 +229,10 @@ pub fn yielded_with<E>(effects: impl IntoIterator<Item = E>) -> Result<Operation
 
 pub trait MachineEffect {
     fn ensure_message_ids(&mut self);
+
+    fn tool_results_mut(&mut self) -> Option<&mut Message> {
+        None
+    }
 }
 
 pub enum ConversationEffect {
@@ -255,6 +268,23 @@ impl MachineEffect for ConversationEffect {
             if message.id.is_none() {
                 message.id = Some(format!("msg_{}", uuid::Uuid::new_v4()));
             }
+        }
+    }
+
+    fn tool_results_mut(&mut self) -> Option<&mut Message> {
+        ConversationEffect::tool_results_mut(self)
+    }
+}
+
+impl ConversationEffect {
+    pub fn tool_results_mut(&mut self) -> Option<&mut Message> {
+        match self {
+            ConversationEffect::AppendMessage(message)
+                if effective_role(message) == EffectiveRole::Tool =>
+            {
+                Some(message)
+            }
+            _ => None,
         }
     }
 }

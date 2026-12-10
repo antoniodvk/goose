@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
@@ -19,9 +19,17 @@ type SharedProviders = HashMap<String, (u64, Arc<dyn Provider>)>;
 pub struct ProviderManager {
     shared: tokio::sync::Mutex<SharedProviders>,
     sessions: Mutex<HashMap<String, SessionSlot>>,
+    disabled_extension_keys: Arc<HashSet<String>>,
 }
 
 impl ProviderManager {
+    pub(super) fn with_disabled_extensions(disabled_extension_keys: Arc<HashSet<String>>) -> Self {
+        Self {
+            disabled_extension_keys,
+            ..Self::default()
+        }
+    }
+
     pub async fn provider_for(&self, session: &Session) -> Result<Arc<dyn Provider>> {
         let name = provider_name_for(session)?;
         let slot = self.slot(&session.id);
@@ -70,11 +78,12 @@ impl ProviderManager {
             return Ok((self.shared(name, &entry).await?, false));
         }
 
-        let mut extensions = resolve_for_agent(EnabledExtensionsState::extensions_or_default(
+        let mut extensions = EnabledExtensionsState::extensions_or_default(
             Some(&session.extension_data),
             Config::global(),
-        ))
-        .await;
+        );
+        extensions.retain(|config| !self.disabled_extension_keys.contains(&config.key()));
+        let mut extensions = resolve_for_agent(extensions).await;
         add_session_id(&mut extensions, &session.id);
         let provider = entry
             .create_with_working_dir(extensions, session.working_dir.clone())
