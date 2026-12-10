@@ -276,6 +276,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn test_batch_manager_creation() {
         let _fixture = TestFixture::new().await;
 
@@ -292,6 +293,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn test_add_event() {
         let _fixture = TestFixture::new().await;
         let mut manager = LangfuseBatchManager::new(
@@ -311,6 +313,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn test_batch_send_success() {
         let fixture = TestFixture::new().await.with_mock_server().await;
 
@@ -338,6 +341,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn test_batch_send_partial_failure() {
         let fixture = TestFixture::new().await.with_mock_server().await;
 
@@ -365,6 +369,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn test_batch_send_complete_failure() {
         let fixture = TestFixture::new().await.with_mock_server().await;
 
@@ -392,6 +397,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn test_create_langfuse_observer() {
         let fixture = TestFixture::new().await.with_mock_server().await;
 
@@ -476,6 +482,7 @@ mod tests {
         assert!(batch_manager.lock().await.is_empty());
     }
     #[tokio::test]
+    #[serial_test::serial]
     async fn test_batch_manager_spawn_sender() {
         let fixture = TestFixture::new().await.with_mock_server().await;
 
